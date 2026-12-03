@@ -2,20 +2,31 @@
 
 #![forbid(unsafe_code)]
 
-/// Crate version returned by scaffold smoke check.
+pub mod crypto;
+pub mod error;
+pub mod format;
+pub mod naming;
+pub mod stream;
+pub mod strength;
+
+pub use crypto::{Passphrase, build_chunk_nonce, derive_key};
+pub use error::MalakaError;
+pub use format::{
+    AuthMode, CipherId, FORMAT_VERSION_1, HEADER_SIZE, HeaderInfo, KdfId, MAGIC, inspect_file,
+    inspect_reader,
+};
+pub use naming::{
+    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_output_path,
+    validate_decrypted_basename,
+};
+pub use stream::{
+    OperationStage, ProgressUpdate, decrypt_file, decrypt_file_with_progress, encrypt_file,
+    encrypt_file_with_progress,
+};
+pub use strength::{PassphraseStrength, evaluate_passphrase};
+
+/// Returns the `malaka-core` crate version.
+#[must_use]
 pub const fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exposes_package_version() {
-        assert!(
-            !core_version().is_empty(),
-            "core version should be non-empty"
-        );
-    }
 }
