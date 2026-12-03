@@ -218,13 +218,15 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
                 .text_color(theme::text_primary())
                 .child(body),
         );
-    } else if strength.has_input && !strength.suggestions.is_empty() {
-        wrapper = wrapper.child(
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child(strength.suggestions[0].clone()),
-        );
+    } else if strength.has_input {
+        if let Some(first) = strength.suggestions.first() {
+            wrapper = wrapper.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(first.clone()),
+            );
+        }
     }
 
     wrapper

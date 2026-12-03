@@ -361,7 +361,7 @@ impl AppState {
                     kind: SelectedFileKind::MlkForDecrypt { header, key_type },
                 });
             }
-            Err(MalakaError::InvalidMagic) => {
+            Err(MalakaError::InvalidMagic | MalakaError::TruncatedHeader { actual: 0..=3, .. }) => {
                 if has_mlk_extension(path) {
                     self.mode = OperationMode::Decrypt;
                     self.inline_error = None;
@@ -370,7 +370,7 @@ impl AppState {
                         file_name,
                         size_bytes,
                         kind: SelectedFileKind::InvalidForDecrypt {
-                            reason: MalakaError::InvalidMagic.to_string(),
+                            reason: "Not a valid .mlk container (missing MLK header)".to_owned(),
                         },
                     });
                 } else if size_bytes > MAX_FILE_SIZE {
@@ -402,6 +402,10 @@ impl AppState {
                         }
                     }
                 }
+            }
+            Err(MalakaError::Io(err)) => {
+                self.phase = FlowPhase::Idle;
+                self.inline_error = Some(format!("Could not read selected file: {err}"));
             }
             Err(err) => {
                 // Header started with `MLK\0` (or failed inspection with version/auth/truncation error).
@@ -496,6 +500,10 @@ impl AppState {
         self.has_confirm_passphrase = !confirm.is_empty();
         self.passphrases_match = passphrase == confirm;
         self.strength = StrengthSummary::evaluate(passphrase);
+    }
+
+    /// Clears any transient inline error (for example when the user edits passphrase text).
+    pub fn clear_inline_error(&mut self) {
         self.inline_error = None;
     }
 
@@ -780,6 +788,21 @@ mod tests {
     #[test]
     fn auto_detects_encrypt_and_decrypt_modes_and_key_type_badges() {
         let dir = test_dir("auto_detect");
+        let empty_plain = write_sample_file(&dir, "empty.txt", b"");
+        let mut state = AppState::new();
+        state.select_file(&empty_plain);
+        assert_eq!(state.mode, OperationMode::Encrypt);
+        assert!(
+            matches!(
+                &state.phase,
+                FlowPhase::Ready(SelectedFileInfo {
+                    kind: SelectedFileKind::PlainForEncrypt { .. },
+                    ..
+                })
+            ),
+            "0-byte plain file must be ready for Encrypt"
+        );
+
         let plain = write_sample_file(&dir, "alice.txt", b"hello malaka desktop");
 
         let mut state = AppState::new();

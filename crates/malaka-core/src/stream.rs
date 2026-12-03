@@ -1,7 +1,7 @@
 //! Streaming chunked XChaCha20-Poly1305 encryption and decryption with atomic temp-file commit.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -149,13 +149,10 @@ where
         });
     }
 
-    let input_file = File::open(input_path).map_err(|err| {
-        if input_path.is_dir() {
-            MalakaError::DirectoryNotSupported
-        } else {
-            MalakaError::Io(err)
-        }
-    })?;
+    // Pre-check metadata before open so special files (e.g. Unix FIFOs) do not block on open,
+    // then re-validate on the opened file handle to eliminate TOCTOU races.
+    let _precheck = crate::naming::validate_lock_input(input_path)?;
+    let input_file = File::open(input_path)?;
     let input = validate_lock_file_handle(input_path, &input_file)?;
     let name_bytes = input.file_name.as_bytes();
     let max_chunk_name_len = usize::try_from(header.chunk_size)
@@ -179,7 +176,9 @@ where
 
     let (temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
     let mut writer = io::BufWriter::new(temp_file);
-    let reader = BufReader::new(input_file.take(MAX_FILE_SIZE + 1));
+    // Read directly from the bounded handle (no BufReader) so plaintext never sits in
+    // an un-zeroized standard library read buffer.
+    let reader = input_file.take(MAX_FILE_SIZE + 1);
 
     encrypt_stream_inner(
         reader,
@@ -409,16 +408,11 @@ where
 {
     let input_path = input_path.as_ref();
     check_cancelled(cancel)?;
-    let input_file = File::open(input_path).map_err(|err| {
-        if input_path.is_dir() {
-            MalakaError::DirectoryNotSupported
-        } else {
-            MalakaError::Io(err)
-        }
-    })?;
+    let _precheck = crate::naming::validate_unlock_input(input_path)?;
+    let input_file = File::open(input_path)?;
     let input = validate_unlock_file_handle(input_path, &input_file)?;
 
-    let mut reader = BufReader::new(input_file);
+    let mut reader = io::BufReader::new(input_file);
     let header_bytes = read_header_exact(&mut reader)?;
     let header = HeaderInfo::from_bytes(&header_bytes)?;
 

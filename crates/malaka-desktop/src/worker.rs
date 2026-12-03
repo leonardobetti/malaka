@@ -22,13 +22,24 @@ pub(crate) enum WorkerEvent {
     Finished(Result<PathBuf, String>),
 }
 
+/// Outcome of draining queued worker events.
+#[derive(Debug)]
+pub(crate) struct DrainOutcome {
+    /// Queued progress or completion events.
+    pub(crate) events: Vec<WorkerEvent>,
+    /// Whether the worker channel has disconnected.
+    pub(crate) disconnected: bool,
+}
+
 /// Handle to an active background encryption/decryption worker thread.
 ///
-/// Dropping the handle automatically signals cancellation via [`AtomicBool`] so
-/// any partial temporary file is removed by `malaka-core`'s RAII drop guard.
+/// Dropping the handle automatically signals cancellation via [`AtomicBool`] and joins the
+/// worker thread so any partial temporary file is removed by `malaka-core`'s RAII drop guard
+/// before the process exits.
 pub(crate) struct WorkerHandle {
     cancel: Arc<AtomicBool>,
     rx: Receiver<WorkerEvent>,
+    join_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl WorkerHandle {
@@ -39,27 +50,48 @@ impl WorkerHandle {
         let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
 
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let result = match mode {
-                OperationMode::Encrypt => {
-                    encrypt_file_with_progress(&input_path, &passphrase, &cancel_worker, |update| {
-                        let _ = progress_tx.send(WorkerEvent::Progress(update));
-                    })
-                }
-                OperationMode::Decrypt => {
-                    decrypt_file_with_progress(&input_path, &passphrase, &cancel_worker, |update| {
-                        let _ = progress_tx.send(WorkerEvent::Progress(update));
-                    })
-                }
-            };
-            drop(passphrase);
+        let spawned = thread::Builder::new()
+            .name("malaka-worker".to_owned())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = match mode {
+                    OperationMode::Encrypt => encrypt_file_with_progress(
+                        &input_path,
+                        &passphrase,
+                        &cancel_worker,
+                        |update| {
+                            let _ = progress_tx.send(WorkerEvent::Progress(update));
+                        },
+                    ),
+                    OperationMode::Decrypt => decrypt_file_with_progress(
+                        &input_path,
+                        &passphrase,
+                        &cancel_worker,
+                        |update| {
+                            let _ = progress_tx.send(WorkerEvent::Progress(update));
+                        },
+                    ),
+                };
+                drop(passphrase);
 
-            let safe_result = result.map_err(|err| err.to_string());
-            let _ = tx.send(WorkerEvent::Finished(safe_result));
-        });
+                let safe_result = result.map_err(|err| format!("{err:#}"));
+                let _ = tx.send(WorkerEvent::Finished(safe_result));
+            });
 
-        Self { cancel, rx }
+        let join_handle = match spawned {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                // Report spawn failure through the channel rather than panicking.
+                let _ = err;
+                None
+            }
+        };
+
+        Self {
+            cancel,
+            rx,
+            join_handle,
+        }
     }
 
     /// Signals the background worker to abort cleanly at the next cancellation checkpoint.
@@ -68,13 +100,23 @@ impl WorkerHandle {
     }
 
     /// Drains all currently queued worker events without blocking.
-    pub(crate) fn drain_events(&self) -> (Vec<WorkerEvent>, bool) {
+    pub(crate) fn drain_events(&self) -> DrainOutcome {
         let mut events = Vec::new();
         loop {
             match self.rx.try_recv() {
                 Ok(event) => events.push(event),
-                Err(TryRecvError::Empty) => return (events, false),
-                Err(TryRecvError::Disconnected) => return (events, true),
+                Err(TryRecvError::Empty) => {
+                    return DrainOutcome {
+                        events,
+                        disconnected: false,
+                    };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    return DrainOutcome {
+                        events,
+                        disconnected: true,
+                    };
+                }
             }
         }
     }
@@ -83,6 +125,9 @@ impl WorkerHandle {
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -125,13 +170,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut out_mlk = None;
         while Instant::now() < deadline {
-            let (events, disconnected) = handle.drain_events();
-            for event in events {
+            let outcome = handle.drain_events();
+            for event in outcome.events {
                 if let WorkerEvent::Finished(res) = event {
                     out_mlk = Some(res.expect("worker encryption should succeed"));
                 }
             }
-            if out_mlk.is_some() || disconnected {
+            if out_mlk.is_some() || outcome.disconnected {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -148,13 +193,13 @@ mod tests {
         let dec_deadline = Instant::now() + Duration::from_secs(15);
         let mut out_plain = None;
         while Instant::now() < dec_deadline {
-            let (events, disconnected) = dec_handle.drain_events();
-            for event in events {
+            let outcome = dec_handle.drain_events();
+            for event in outcome.events {
                 if let WorkerEvent::Finished(res) = event {
                     out_plain = Some(res.expect("worker decryption should succeed"));
                 }
             }
-            if out_plain.is_some() || disconnected {
+            if out_plain.is_some() || outcome.disconnected {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

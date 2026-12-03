@@ -30,10 +30,19 @@ pub(crate) fn run(start_dir: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     let dir = match start_dir {
-        Some(path) => path,
+        Some(path) => {
+            if !path.is_dir() {
+                bail!(
+                    "starting path '{}' is not an existing directory",
+                    path.display()
+                );
+            }
+            path
+        }
         None => std::env::current_dir().context("failed to determine current directory")?,
     };
 
+    install_terminal_panic_hook();
     let mut guard = TerminalSession::enter()?;
     let mut state = AppState::new(dir);
 
@@ -90,6 +99,20 @@ impl TerminalSession {
         };
         Ok(Self { terminal })
     }
+}
+
+fn install_terminal_panic_hook() {
+    use std::sync::Once;
+    static HOOK_ONCE: Once = Once::new();
+    HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
+            prev(info);
+        }));
+    });
 }
 
 impl Drop for TerminalSession {

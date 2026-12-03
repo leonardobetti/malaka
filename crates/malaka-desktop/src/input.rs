@@ -146,7 +146,7 @@ impl PassphraseInput {
             id: SharedString::from(id),
             toggle_id: SharedString::from(format!("{id}-toggle")),
             placeholder: placeholder.into(),
-            value: Zeroizing::new(String::new()),
+            value: Zeroizing::new(String::with_capacity(256)),
             selection: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -180,23 +180,23 @@ impl PassphraseInput {
         }
     }
 
-    /// Zeroizes and clears the passphrase buffer and resets mask visibility.
-    pub(crate) fn clear(&mut self, cx: &mut Context<'_, Self>) {
+    /// Zeroizes and clears the passphrase buffer without emitting `Changed` (for programmatic resets).
+    pub(crate) fn clear_silent(&mut self, cx: &mut Context<'_, Self>) {
         self.value.zeroize();
-        self.value = Zeroizing::new(String::new());
+        self.value = Zeroizing::new(String::with_capacity(256));
         self.selection = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
         self.mask = MaskVisibility::Masked;
         self.validation = FieldValidation::Valid;
         self.last_layout = None;
-        cx.emit(PassphraseInputEvent::Changed);
         cx.notify();
     }
 
     /// Toggles masked (`•`) vs revealed display.
     pub(crate) fn toggle_mask(&mut self, cx: &mut Context<'_, Self>) {
         self.mask = self.mask.toggle();
+        self.last_layout = None;
         cx.notify();
     }
 
@@ -312,8 +312,12 @@ impl PassphraseInput {
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let single_line = sanitize_single_line(&text);
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(Zeroizing::new)
+        {
+            let single_line = Zeroizing::new(sanitize_single_line(&text));
             self.replace_text_in_range(None, single_line.as_str(), window, cx);
         }
     }
@@ -375,19 +379,24 @@ impl PassphraseInput {
         }
     }
 
-    fn display_string_and_byte(&self, value_byte: usize) -> (String, usize) {
+    fn display_offset(&self, value_byte: usize) -> usize {
         let clamped = clamp_to_char_boundary(&self.value, value_byte);
         match self.mask {
-            MaskVisibility::Revealed => (self.value.as_str().to_owned(), clamped),
+            MaskVisibility::Revealed => clamped,
             MaskVisibility::Masked => {
-                let total_chars = self.value.chars().count();
                 let target_chars = self
                     .value
                     .get(..clamped)
                     .map_or(0, |prefix| prefix.chars().count());
-                let masked = "•".repeat(total_chars);
-                (masked, target_chars.saturating_mul('•'.len_utf8()))
+                target_chars.saturating_mul('•'.len_utf8())
             }
+        }
+    }
+
+    fn display_text(&self) -> String {
+        match self.mask {
+            MaskVisibility::Revealed => self.value.as_str().to_owned(),
+            MaskVisibility::Masked => "•".repeat(self.value.chars().count()),
         }
     }
 
@@ -495,7 +504,7 @@ impl EntityInputHandler for PassphraseInput {
         if let Some(sel) = new_selected_range {
             let sel_start = start + utf16_to_utf8_offset(clean.as_str(), sel.start);
             let sel_end = start + utf16_to_utf8_offset(clean.as_str(), sel.end);
-            self.selection = sel_start..sel_end;
+            self.selection = sel_start.min(sel_end)..sel_start.max(sel_end);
         } else {
             let end = start + clean.len();
             self.selection = end..end;
@@ -595,23 +604,26 @@ impl PassphraseInput {
         let focus_handle = self.focus_handle.clone();
         let is_empty = self.value.is_empty();
         let placeholder = self.placeholder.clone();
-        let (display_text, cursor_display_byte) =
-            self.display_string_and_byte(self.cursor_offset());
-        let (_, sel_start_display) = self.display_string_and_byte(self.selection.start);
-        let (_, sel_end_display) = self.display_string_and_byte(self.selection.end);
+        let display_text = if is_empty {
+            None
+        } else {
+            Some(self.display_text())
+        };
+        let cursor_display_byte = self.display_offset(self.cursor_offset());
+        let sel_start_display = self.display_offset(self.selection.start);
+        let sel_end_display = self.display_offset(self.selection.end);
 
         div().flex_1().h_full().overflow_hidden().child(
             canvas(
                 move |bounds, window, cx| {
                     let font = window.text_style().font();
                     let line_height = window.line_height();
-                    let (text_to_shape, text_color) = if is_empty {
-                        (placeholder.clone(), gpui::rgb_to_hsla(theme::text_muted()))
-                    } else {
-                        (
-                            SharedString::from(display_text.clone()),
+                    let (text_to_shape, text_color) = match display_text.as_deref() {
+                        None => (placeholder.clone(), gpui::rgb_to_hsla(theme::text_muted())),
+                        Some(text) => (
+                            SharedString::from(text.to_owned()),
                             gpui::rgb_to_hsla(theme::text_primary()),
-                        )
+                        ),
                     };
                     let run = TextRun {
                         len: text_to_shape.len(),

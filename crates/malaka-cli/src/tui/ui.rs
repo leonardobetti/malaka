@@ -301,9 +301,9 @@ fn render_valid_preview(
             Span::styled("KDF:     ", Style::default().fg(TEXT_MUTED)),
             Span::styled(
                 format!(
-                    "{} ({} MiB, t={}, p={})",
+                    "{} ({}, t={}, p={})",
                     header.kdf_id,
-                    header.argon2_m_kib / 1024,
+                    format_bytes(u64::from(header.argon2_m_kib) * 1024),
                     header.argon2_t_cost,
                     header.argon2_p_cost
                 ),
@@ -578,9 +578,9 @@ fn render_prompt_summary(frame: &mut Frame<'_>, area: Rect, prompt: &PassphraseP
                     Span::styled(badge_text, badge_style),
                     Span::styled(
                         format!(
-                            "  •  {} ({} MiB, t={}, p={})",
+                            "  •  {} ({}, t={}, p={})",
                             header.kdf_id,
-                            header.argon2_m_kib / 1024,
+                            format_bytes(u64::from(header.argon2_m_kib) * 1024),
                             header.argon2_t_cost,
                             header.argon2_p_cost
                         ),
@@ -607,24 +607,29 @@ fn render_secret_box(
     mask: MaskMode,
     focus: FieldFocus,
 ) {
-    let text = display_secret(secret, mask);
     let (border, cursor) = match focus {
         FieldFocus::Focused => (CYAN, "_"),
         FieldFocus::Unfocused => (BORDER_MUTED, ""),
     };
-    let widget = Paragraph::new(Span::styled(
-        format!("{text}{cursor}"),
-        Style::default().fg(TEXT_PRIMARY),
-    ))
+    let text_style = Style::default().fg(TEXT_PRIMARY);
+    let widget = match mask {
+        MaskMode::Visible => {
+            // Borrow `secret` directly so no unzeroized heap String is allocated per frame.
+            Paragraph::new(Line::from(vec![
+                Span::styled(secret, text_style),
+                Span::styled(cursor, text_style),
+            ]))
+        }
+        MaskMode::Masked => {
+            let bullets = "•".repeat(secret.chars().count());
+            Paragraph::new(Line::from(vec![
+                Span::styled(bullets, text_style),
+                Span::styled(cursor, text_style),
+            ]))
+        }
+    }
     .block(rounded_block(title, border));
     frame.render_widget(widget, area);
-}
-
-fn display_secret(secret: &str, mask: MaskMode) -> String {
-    match mask {
-        MaskMode::Masked => "•".repeat(secret.chars().count()),
-        MaskMode::Visible => secret.to_owned(),
-    }
 }
 
 fn render_mask_toggle(

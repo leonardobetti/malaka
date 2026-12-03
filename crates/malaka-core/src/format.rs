@@ -287,14 +287,14 @@ impl HeaderInfo {
         out
     }
 
-    /// Parses a 56-byte `.mlk` v1 header slice.
+    /// Parses a 56-byte `.mlk` v1 header slice and validates `DoS` bounds.
     ///
     /// # Errors
     ///
     /// Returns [`MalakaError::InvalidMagic`], [`MalakaError::TruncatedHeader`],
     /// [`MalakaError::UnsupportedVersion`], [`MalakaError::UnsupportedAuthMode`],
-    /// [`MalakaError::UnsupportedKdf`], or [`MalakaError::UnsupportedCipher`]
-    /// if the header bytes are invalid.
+    /// [`MalakaError::UnsupportedKdf`], [`MalakaError::UnsupportedCipher`], or
+    /// [`MalakaError::InvalidHeaderParams`] if the header bytes are invalid or exceed bounds.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, MalakaError> {
         if bytes.len() >= MAGIC.len() && bytes[0..4] != MAGIC {
             return Err(MalakaError::InvalidMagic);
@@ -428,6 +428,13 @@ pub fn inspect_file(path: impl AsRef<Path>) -> Result<HeaderInfo, MalakaError> {
         return Err(MalakaError::NotARegularFile);
     }
     let file = File::open(path)?;
+    let handle_meta = file.metadata()?;
+    if handle_meta.is_dir() {
+        return Err(MalakaError::DirectoryNotSupported);
+    }
+    if !handle_meta.is_file() {
+        return Err(MalakaError::NotARegularFile);
+    }
     inspect_reader(file)
 }
 

@@ -61,10 +61,12 @@ impl MalakaApp {
             cx.subscribe(
                 &passphrase_input,
                 |this, _, _: &PassphraseInputEvent, cx| {
+                    this.state.clear_inline_error();
                     this.sync_inputs(cx);
                 },
             ),
             cx.subscribe(&confirm_input, |this, _, _: &PassphraseInputEvent, cx| {
+                this.state.clear_inline_error();
                 this.sync_inputs(cx);
             }),
         ];
@@ -85,9 +87,13 @@ impl MalakaApp {
     }
 
     fn sync_inputs(&mut self, cx: &mut Context<'_, Self>) {
-        let primary = self.passphrase_input.read(cx).as_str().to_owned();
-        let confirm = self.confirm_input.read(cx).as_str().to_owned();
-        self.state.sync_passphrase_feedback(&primary, &confirm);
+        let primary_entity = self.passphrase_input.clone();
+        let confirm_entity = self.confirm_input.clone();
+        {
+            let primary = primary_entity.read(cx).as_str();
+            let confirm = confirm_entity.read(cx).as_str();
+            self.state.sync_passphrase_feedback(primary, confirm);
+        }
 
         let confirm_validation = if self.state.mode == OperationMode::Encrypt
             && self.state.has_confirm_passphrase
@@ -108,8 +114,16 @@ impl MalakaApp {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.state.mode == mode
+            || matches!(
+                self.state.phase,
+                FlowPhase::Processing { .. } | FlowPhase::CompletedModal { .. }
+            )
+        {
+            return;
+        }
         self.state.set_mode(mode);
-        self.confirm_input.update(cx, PassphraseInput::clear);
+        self.confirm_input.update(cx, PassphraseInput::clear_silent);
         self.sync_inputs(cx);
         if matches!(self.state.phase, FlowPhase::Ready(_)) {
             let focus = self.passphrase_input.focus_handle(cx);
@@ -152,10 +166,17 @@ impl MalakaApp {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.passphrase_input.update(cx, PassphraseInput::clear);
-        self.confirm_input.update(cx, PassphraseInput::clear);
-        self.state.select_file(path);
+        if matches!(
+            self.state.phase,
+            FlowPhase::Processing { .. } | FlowPhase::CompletedModal { .. }
+        ) {
+            return;
+        }
+        self.passphrase_input
+            .update(cx, PassphraseInput::clear_silent);
+        self.confirm_input.update(cx, PassphraseInput::clear_silent);
         self.sync_inputs(cx);
+        self.state.select_file(path);
 
         if matches!(self.state.phase, FlowPhase::Ready(_)) {
             let focus = self.passphrase_input.focus_handle(cx);
@@ -168,18 +189,23 @@ impl MalakaApp {
         if matches!(self.state.phase, FlowPhase::Processing { .. }) {
             return;
         }
-        self.passphrase_input.update(cx, PassphraseInput::clear);
-        self.confirm_input.update(cx, PassphraseInput::clear);
+        self.passphrase_input
+            .update(cx, PassphraseInput::clear_silent);
+        self.confirm_input.update(cx, PassphraseInput::clear_silent);
         self.state.reset_to_idle();
         window.focus(&self.select_button_focus, cx);
         cx.notify();
     }
 
     pub(crate) fn submit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let primary_val = self.passphrase_input.read(cx).as_str().to_owned();
-        let confirm_val = self.confirm_input.read(cx).as_str().to_owned();
-        let Some((mode, input_path)) = self.state.try_begin_processing(&primary_val, &confirm_val)
-        else {
+        let primary_entity = self.passphrase_input.clone();
+        let confirm_entity = self.confirm_input.clone();
+        let begin = {
+            let primary_val = primary_entity.read(cx).as_str();
+            let confirm_val = confirm_entity.read(cx).as_str();
+            self.state.try_begin_processing(primary_val, confirm_val)
+        };
+        let Some((mode, input_path)) = begin else {
             cx.notify();
             return;
         };
@@ -199,10 +225,10 @@ impl MalakaApp {
                     let Some(worker) = &this.worker else {
                         return false;
                     };
-                    let (events, disconnected) = worker.drain_events();
+                    let outcome = worker.drain_events();
                     let mut finished: Option<Result<PathBuf, String>> = None;
 
-                    for event in events {
+                    for event in outcome.events {
                         match event {
                             WorkerEvent::Progress(update) => this.state.apply_progress(update),
                             WorkerEvent::Finished(res) => finished = Some(res),
@@ -212,7 +238,14 @@ impl MalakaApp {
                     if let Some(result) = finished {
                         this.worker = None;
                         this.poll_task = None;
+                        let succeeded = result.is_ok();
                         this.state.finish_processing(result);
+                        if succeeded {
+                            this.passphrase_input
+                                .update(cx, PassphraseInput::clear_silent);
+                            this.confirm_input.update(cx, PassphraseInput::clear_silent);
+                            this.sync_inputs(cx);
+                        }
                         if matches!(this.state.phase, FlowPhase::CompletedModal { .. }) {
                             window.focus(&this.ok_focus, cx);
                         } else if matches!(this.state.phase, FlowPhase::Ready(_)) {
@@ -223,11 +256,15 @@ impl MalakaApp {
                         return false;
                     }
 
-                    if disconnected {
+                    if outcome.disconnected {
                         this.worker = None;
                         this.poll_task = None;
                         this.state
                             .finish_processing(Err("Worker exited unexpectedly.".to_owned()));
+                        if matches!(this.state.phase, FlowPhase::Ready(_)) {
+                            let focus = this.passphrase_input.focus_handle(cx);
+                            window.focus(&focus, cx);
+                        }
                         cx.notify();
                         return false;
                     }
@@ -253,8 +290,9 @@ impl MalakaApp {
     }
 
     pub(crate) fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.passphrase_input.update(cx, PassphraseInput::clear);
-        self.confirm_input.update(cx, PassphraseInput::clear);
+        self.passphrase_input
+            .update(cx, PassphraseInput::clear_silent);
+        self.confirm_input.update(cx, PassphraseInput::clear_silent);
         self.state.dismiss_completion_modal();
         window.focus(&self.select_button_focus, cx);
         cx.notify();

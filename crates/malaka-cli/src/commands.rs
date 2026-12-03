@@ -527,6 +527,12 @@ impl CliProgressPrinter {
     }
 }
 
+impl Drop for CliProgressPrinter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 pub(crate) fn progress_percent(processed: u64, total: u64) -> u64 {
     if total == 0 {
         return 100;

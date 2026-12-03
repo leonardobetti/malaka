@@ -208,8 +208,8 @@ impl PassphrasePromptState {
             file_size,
             output_preview: Some(output_preview),
             header_info: None,
-            passphrase: Zeroizing::new(String::new()),
-            confirm: Zeroizing::new(String::new()),
+            passphrase: Zeroizing::new(String::with_capacity(256)),
+            confirm: Zeroizing::new(String::with_capacity(256)),
             strength: evaluate_passphrase(""),
             active_field: PassphraseField::Primary,
             mask: MaskMode::Masked,
@@ -224,8 +224,8 @@ impl PassphrasePromptState {
             file_size,
             output_preview: None,
             header_info: Some(header_info),
-            passphrase: Zeroizing::new(String::new()),
-            confirm: Zeroizing::new(String::new()),
+            passphrase: Zeroizing::new(String::with_capacity(256)),
+            confirm: Zeroizing::new(String::with_capacity(256)),
             strength: evaluate_passphrase(""),
             active_field: PassphraseField::Primary,
             mask: MaskMode::Masked,
@@ -343,6 +343,17 @@ pub(crate) struct ProcessingState {
     pub(crate) tick: u64,
     /// Receiver from the background worker thread.
     worker_rx: Receiver<WorkerMessage>,
+    /// Join handle so dropping `ProcessingState` signals cancel and joins cleanly.
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for ProcessingState {
+    fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl fmt::Debug for ProcessingState {
@@ -998,28 +1009,32 @@ impl AppState {
         let (tx, rx) = mpsc::channel();
         let worker_input = input_path.clone();
 
-        thread::spawn(move || {
-            let progress_tx = tx.clone();
-            let result = match kind {
-                OperationKind::Encrypt => encrypt_file_with_progress(
-                    &worker_input,
-                    &passphrase,
-                    &worker_cancel,
-                    |update| {
-                        let _ = progress_tx.send(WorkerMessage::Progress(update));
-                    },
-                ),
-                OperationKind::Decrypt => decrypt_file_with_progress(
-                    &worker_input,
-                    &passphrase,
-                    &worker_cancel,
-                    |update| {
-                        let _ = progress_tx.send(WorkerMessage::Progress(update));
-                    },
-                ),
-            };
-            let _ = tx.send(WorkerMessage::Finished(result));
-        });
+        let join_handle = thread::Builder::new()
+            .name("malaka-tui-worker".to_owned())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = match kind {
+                    OperationKind::Encrypt => encrypt_file_with_progress(
+                        &worker_input,
+                        &passphrase,
+                        &worker_cancel,
+                        |update| {
+                            let _ = progress_tx.send(WorkerMessage::Progress(update));
+                        },
+                    ),
+                    OperationKind::Decrypt => decrypt_file_with_progress(
+                        &worker_input,
+                        &passphrase,
+                        &worker_cancel,
+                        |update| {
+                            let _ = progress_tx.send(WorkerMessage::Progress(update));
+                        },
+                    ),
+                };
+                drop(passphrase);
+                let _ = tx.send(WorkerMessage::Finished(result));
+            })
+            .ok();
 
         let progress = ProgressSnapshot {
             stage: OperationStage::DerivingKey,
@@ -1035,6 +1050,7 @@ impl AppState {
             cancel_requested: false,
             tick: 0,
             worker_rx: rx,
+            join_handle,
         });
     }
 
@@ -1145,7 +1161,7 @@ fn build_retry_context(kind: OperationKind, input_path: &Path) -> Option<RetryCo
             kind,
             input_path: input_path.to_path_buf(),
             file_size: size,
-            output_preview: resolve_lock_output_path(input_path).ok(),
+            output_preview: Some(resolve_lock_output_path(input_path).ok()?),
             header_info: None,
         }),
         OperationKind::Decrypt => Some(RetryContext {
@@ -1153,7 +1169,7 @@ fn build_retry_context(kind: OperationKind, input_path: &Path) -> Option<RetryCo
             input_path: input_path.to_path_buf(),
             file_size: size,
             output_preview: None,
-            header_info: inspect_file(input_path).ok(),
+            header_info: Some(inspect_file(input_path).ok()?),
         }),
     }
 }
@@ -1186,7 +1202,7 @@ fn load_directory_entries(dir: &Path, mode: Mode) -> Vec<DirEntryItem> {
     for entry in read_dir.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
         let kind = if meta.is_dir() {

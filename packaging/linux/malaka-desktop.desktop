@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Malaka
+GenericName=Offline File Encryption
+Comment=100% offline single-file encryption and decryption (.mlk)
+Exec=malaka-desktop %F
+Icon=malaka-desktop
+Terminal=false
+Categories=Utility;Security;
+MimeType=application/x-malaka;
+StartupWMClass=malaka-desktop
