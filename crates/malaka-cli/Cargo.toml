@@ -1,0 +1,18 @@
+[package]
+name = "malaka-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Colorful Bubble Tea-inspired TUI and fast scriptable CLI for Malaka."
+
+[[bin]]
+name = "malaka"
+path = "src/main.rs"
+
+[dependencies]
+malaka-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,50 @@
+# Malaka supply-chain & zero-network policy enforced by `cargo deny check`.
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+  "AGPL-3.0",
+  "AGPL-3.0-only",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MIT",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Zero-network guarantee: fail the build if any networking/HTTP/TLS crate enters the tree.
+deny = [
+  { name = "reqwest", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "hyper", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "ureq", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "curl", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "surf", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "attohttpc", reason = "Malaka is strictly offline; zero networking crates permitted" },
+  { name = "rustls", reason = "Malaka is strictly offline; zero TLS/networking crates permitted" },
+  { name = "native-tls", reason = "Malaka is strictly offline; zero TLS/networking crates permitted" },
+  { name = "openssl", reason = "Malaka is strictly offline; zero external OpenSSL dependency permitted" },
+  { name = "tokio-tungstenite", reason = "Malaka is strictly offline; zero WebSocket crates permitted" },
+  { name = "tungstenite", reason = "Malaka is strictly offline; zero WebSocket crates permitted" },
+  { name = "axum", reason = "Malaka is strictly offline; no HTTP server permitted" },
+  { name = "actix-web", reason = "Malaka is strictly offline; no HTTP server permitted" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

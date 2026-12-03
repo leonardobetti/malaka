@@ -1,0 +1,8 @@
+{
+  "entries": [
+    {
+      "path": "~/.gemini/config/plugins",
+      "include_only": ["pstack", "beautiful-rust"]
+    }
+  ]
+}
