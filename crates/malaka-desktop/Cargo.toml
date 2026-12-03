@@ -8,7 +8,11 @@ repository.workspace = true
 description = "Native GPUI desktop application for Malaka (Linear + ArtsCraftLauncher aesthetic)."
 
 [dependencies]
+anyhow.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
 malaka-core.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true
