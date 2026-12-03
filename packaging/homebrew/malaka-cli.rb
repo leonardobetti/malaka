@@ -1,7 +1,7 @@
 class MalakaCli < Formula
   desc "100% offline .mlk file encryption, decryption, and inspection"
   homepage "https://github.com/leonardobetti/malaka"
-  version "0.1.0"
+  version "0.1.0-beta.1"
   license "AGPL-3.0-only"
 
   head do

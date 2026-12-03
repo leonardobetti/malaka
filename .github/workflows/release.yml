@@ -224,8 +224,21 @@ jobs:
           LC_ALL=C sha256sum -- * | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Prepare beta release notes
+        if: contains(github.ref_name, '-')
+        shell: bash
+        run: |
+          cat <<'EOF' > /tmp/release-body.md
+          > **Beta Release (${{ github.ref_name }})**
+          >
+          > This is a pre-release beta build of Malaka for testing and feedback. Do not rely on beta builds as your sole copy of irreplaceable data without keeping verified plaintext backups.
+
+          EOF
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+          body_path: ${{ contains(github.ref_name, '-') && '/tmp/release-body.md' || '' }}
           files: release-assets/*

@@ -179,7 +179,15 @@ verify_checksum() {
 resolve_latest_version() {
     effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
     tag="${effective_url##*/}"
-    if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+    if [ -z "$tag" ] || [ "$tag" = "latest" ] || [ "$tag" = "releases" ]; then
+        # GitHub /releases/latest ignores prereleases, so fall back to the newest published release tag.
+        tag="$(
+            curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/releases?per_page=1" \
+                | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -n 1
+        )"
+    fi
+    if [ -z "$tag" ]; then
         err "could not determine latest release tag from GitHub; pass --version <tag>"
         exit 1
     fi
