@@ -220,8 +220,8 @@ Phase 0 (Repo, Workspace, BeautifulRust Lints, Security & Cache Policy)
 
 ### Phase 4 — Release 1 Hardening, Security Docs & Cross-Platform Packaging
 - **Depends on:** Phase 2, Phase 3
-- **Files:** `.github/workflows/*`, packaging manifests (macOS `.app`/`.dmg`, Linux AppImage/tarball, Windows `.exe`/`.msi`), `README.md` (with GUI + TUI/CLI demo GIF), `SECURITY.md`
-- **One change:** Cross-platform release builds for macOS, Linux, and Windows, CI enforcement of `cargo audit` + `cargo deny` (zero network crates), honest threat model in `SECURITY.md`, and portfolio-ready `README.md` with demo GIF.
+- **Files:** `.github/workflows/{ci.yml,release.yml}`, `scripts/{install.sh,build-appimage.sh}`, `packaging/homebrew/malaka-cli.rb`, `packaging/linux/malaka-desktop.{desktop,svg}`, `README.md` (with GUI + TUI/CLI demo GIF guide), `SECURITY.md`
+- **One change:** Cross-platform CI & release builds for macOS, Linux (including `.AppImage` for `malaka-desktop`), and Windows; `curl | sh` installer script (`install.sh`); Homebrew formula (`malaka-cli.rb`) for `malaka-cli`; CI enforcement of `cargo audit` + `cargo deny` (zero network crates); honest threat model in `SECURITY.md`; and portfolio-ready `README.md`.
 - **Verification:**
   - [ ] **Unit:** `cargo test --workspace --release` and `cargo clippy --workspace --all-targets` green on Linux, macOS, and Windows.
   - [ ] **Live:** Built artifact on each OS runs offline (network disabled) and passes lock/inspect/unlock round-trip; `cargo deny check` and `cargo audit` pass cleanly in CI.

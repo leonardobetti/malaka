@@ -25,7 +25,7 @@ const EVENT_POLL_MS: u64 = 60;
 pub(crate) fn run(start_dir: Option<PathBuf>) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
-            "interactive TUI requires a terminal (TTY); use `malaka lock`, `malaka unlock`, or `malaka inspect` for non-interactive scripting"
+            "interactive TUI requires a terminal (TTY); use `malaka-cli lock`, `malaka-cli unlock`, or `malaka-cli inspect` for non-interactive scripting"
         );
     }
 

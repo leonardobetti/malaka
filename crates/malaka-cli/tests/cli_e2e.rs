@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 use malaka_core::{AuthMode, HeaderInfo, MAX_FILE_SIZE};
 
 fn malaka_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_malaka")
+    env!("CARGO_BIN_EXE_malaka-cli")
 }
 
 fn test_dir(name: &str) -> PathBuf {

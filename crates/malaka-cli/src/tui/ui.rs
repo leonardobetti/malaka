@@ -74,7 +74,7 @@ fn render_header_banner(frame: &mut Frame<'_>, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  •  Argon2id + XChaCha20-Poly1305  •  Zero Network  ",
+            "  •  Argon2id + XChaCha20-Poly1305  ",
             Style::default().fg(TEXT_MUTED),
         ),
         Span::styled(

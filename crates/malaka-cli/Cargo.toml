@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Colorful Bubble Tea-inspired TUI and fast scriptable CLI for Malaka."
 
 [[bin]]
-name = "malaka"
+name = "malaka-cli"
 path = "src/main.rs"
 
 [dependencies]

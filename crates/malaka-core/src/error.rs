@@ -135,6 +135,6 @@ pub enum MalakaError {
     Cancelled,
 
     /// Underlying filesystem or stream I/O error.
-    #[error("I/O error: {0}")]
+    #[error("I/O error")]
     Io(#[from] std::io::Error),
 }

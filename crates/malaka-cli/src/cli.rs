@@ -7,10 +7,10 @@ use clap::{Args, Parser, Subcommand};
 /// Top-level CLI parser for Malaka.
 #[derive(Debug, Parser)]
 #[command(
-    name = "malaka",
+    name = "malaka-cli",
     version,
     about = "100% offline .mlk file encryption, decryption, and inspection",
-    long_about = "Malaka encrypts and decrypts single files offline using Argon2id and chunked XChaCha20-Poly1305.\nRun without arguments or use `malaka tui` to open the colorful interactive TUI."
+    long_about = "Malaka encrypts and decrypts single files offline using Argon2id and chunked XChaCha20-Poly1305.\nRun without arguments or use `malaka-cli tui` to open the colorful interactive TUI."
 )]
 pub(crate) struct Cli {
     /// Optional subcommand; launches the interactive TUI when omitted.

@@ -24,7 +24,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ValidatedInput {
-    /// Canonical parent directory where sibling temp/output files are written.
+    /// Parent directory where sibling temp/output files are written.
     pub parent_dir: PathBuf,
     /// Original UTF-8 basename of the input file.
     pub file_name: String,
@@ -32,14 +32,29 @@ pub struct ValidatedInput {
     pub size_bytes: u64,
 }
 
-/// Validates an input file for encryption: rejects directories, non-regular files, and files > 1 GiB.
+/// Validates an input file for encryption: rejects directories, non-regular files,
+/// files > 1 GiB, and basenames that cannot be safely restored on decrypt.
 ///
 /// # Errors
 ///
 /// Returns [`MalakaError::DirectoryNotSupported`], [`MalakaError::NotARegularFile`],
 /// [`MalakaError::FileTooLarge`], [`MalakaError::InvalidFilename`], or [`MalakaError::Io`].
 pub fn validate_lock_input(path: &Path) -> Result<ValidatedInput, MalakaError> {
-    let info = validate_regular_file(path)?;
+    let meta = fs::metadata(path)?;
+    validate_lock_metadata(path, &meta)
+}
+
+pub(crate) fn validate_lock_file_handle(
+    path: &Path,
+    file: &fs::File,
+) -> Result<ValidatedInput, MalakaError> {
+    let meta = file.metadata()?;
+    validate_lock_metadata(path, &meta)
+}
+
+fn validate_lock_metadata(path: &Path, meta: &fs::Metadata) -> Result<ValidatedInput, MalakaError> {
+    let info = extract_regular_file_info(path, meta)?;
+    let _ = validate_decrypted_basename(&info.file_name)?;
     if info.size_bytes > MAX_FILE_SIZE {
         return Err(MalakaError::FileTooLarge {
             size: info.size_bytes,
@@ -56,11 +71,22 @@ pub fn validate_lock_input(path: &Path) -> Result<ValidatedInput, MalakaError> {
 /// Returns [`MalakaError::DirectoryNotSupported`], [`MalakaError::NotARegularFile`],
 /// [`MalakaError::InvalidFilename`], or [`MalakaError::Io`].
 pub fn validate_unlock_input(path: &Path) -> Result<ValidatedInput, MalakaError> {
-    validate_regular_file(path)
+    let meta = fs::metadata(path)?;
+    extract_regular_file_info(path, &meta)
 }
 
-fn validate_regular_file(path: &Path) -> Result<ValidatedInput, MalakaError> {
-    let meta = fs::metadata(path)?;
+pub(crate) fn validate_unlock_file_handle(
+    path: &Path,
+    file: &fs::File,
+) -> Result<ValidatedInput, MalakaError> {
+    let meta = file.metadata()?;
+    extract_regular_file_info(path, &meta)
+}
+
+fn extract_regular_file_info(
+    path: &Path,
+    meta: &fs::Metadata,
+) -> Result<ValidatedInput, MalakaError> {
     if meta.is_dir() {
         return Err(MalakaError::DirectoryNotSupported);
     }
@@ -346,6 +372,16 @@ mod tests {
                 Err(MalakaError::DirectoryNotSupported)
             ),
             "directory must be rejected"
+        );
+
+        let reserved_src = dir.join("aux.c");
+        File::create(&reserved_src).expect("create aux.c");
+        assert!(
+            matches!(
+                validate_lock_input(&reserved_src),
+                Err(MalakaError::InvalidFilename { .. })
+            ),
+            "reserved basename must be rejected prior to encryption"
         );
 
         let oversized = dir.join("too_big.bin");

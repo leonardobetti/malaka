@@ -1,7 +1,7 @@
 //! Streaming chunked XChaCha20-Poly1305 encryption and decryption with atomic temp-file commit.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,18 +16,21 @@ use crate::crypto::{
 use crate::error::MalakaError;
 use crate::format::{AuthMode, HEADER_SIZE, HeaderInfo, POLY1305_TAG_LEN};
 use crate::naming::{
-    resolve_lock_output_path, resolve_unlock_output_path, validate_decrypted_basename,
-    validate_lock_input, validate_unlock_input,
+    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_output_path,
+    validate_decrypted_basename, validate_lock_file_handle, validate_unlock_file_handle,
 };
 
 /// Maximum plaintext byte length of a filename inside Chunk 0 metadata (`u16::MAX`).
 const MAX_METADATA_NAME_LEN: usize = 65_535;
 
-/// Minimum ciphertext byte length of Chunk 0 (`u16` length prefix + Poly1305 tag).
-const MIN_CHUNK0_CT_LEN: u32 = 2 + 16;
+/// Poly1305 authentication tag length as `u32`.
+const TAG_LEN_U32: u32 = 16;
+
+/// Minimum ciphertext byte length of Chunk 0 (`u16` length + >=1B filename + Poly1305 tag).
+const MIN_CHUNK0_CT_LEN: u32 = 2 + 1 + TAG_LEN_U32;
 
 /// Maximum ciphertext byte length of Chunk 0 (`2 + 65535 + 16`).
-const MAX_CHUNK0_CT_LEN: u32 = 2 + 65_535 + 16;
+const MAX_CHUNK0_CT_LEN: u32 = 2 + 65_535 + TAG_LEN_U32;
 
 /// Current stage of an encryption or decryption operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,11 +149,22 @@ where
         });
     }
 
-    let input = validate_lock_input(input_path)?;
+    let input_file = File::open(input_path).map_err(|err| {
+        if input_path.is_dir() {
+            MalakaError::DirectoryNotSupported
+        } else {
+            MalakaError::Io(err)
+        }
+    })?;
+    let input = validate_lock_file_handle(input_path, &input_file)?;
     let name_bytes = input.file_name.as_bytes();
-    if name_bytes.len() > MAX_METADATA_NAME_LEN {
+    let max_chunk_name_len = usize::try_from(header.chunk_size)
+        .unwrap_or(MAX_METADATA_NAME_LEN)
+        .saturating_sub(2)
+        .min(MAX_METADATA_NAME_LEN);
+    if name_bytes.len() > max_chunk_name_len {
         return Err(MalakaError::InvalidFilename {
-            reason: "filename exceeds 65535 bytes",
+            reason: "filename exceeds metadata chunk capacity",
         });
     }
 
@@ -164,8 +178,8 @@ where
     check_cancelled(cancel)?;
 
     let (temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
-    let mut writer = BufWriter::new(temp_file);
-    let reader = BufReader::new(File::open(input_path)?);
+    let mut writer = io::BufWriter::new(temp_file);
+    let reader = BufReader::new(input_file.take(MAX_FILE_SIZE + 1));
 
     encrypt_stream_inner(
         reader,
@@ -272,7 +286,16 @@ fn encrypt_stream_inner<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
         };
 
         let plain_len =
-            u64::try_from(curr_buf.len()).map_err(|_| MalakaError::ChunkIndexOverflow)?;
+            u64::try_from(curr_buf.len()).map_err(|_| MalakaError::InvalidHeaderParams {
+                reason: "chunk length exceeds u64",
+            })?;
+        bytes_processed = bytes_processed.saturating_add(plain_len);
+        if bytes_processed > MAX_FILE_SIZE {
+            return Err(MalakaError::FileTooLarge {
+                size: bytes_processed,
+                max: MAX_FILE_SIZE,
+            });
+        }
         write_encrypted_chunk(
             writer,
             &cipher,
@@ -283,7 +306,6 @@ fn encrypt_stream_inner<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
             &mut curr_buf,
         )?;
 
-        bytes_processed = bytes_processed.saturating_add(plain_len);
         on_progress(ProgressUpdate {
             stage: OperationStage::Encrypting,
             bytes_processed,
@@ -387,12 +409,18 @@ where
 {
     let input_path = input_path.as_ref();
     check_cancelled(cancel)?;
-    let input = validate_unlock_input(input_path)?;
+    let input_file = File::open(input_path).map_err(|err| {
+        if input_path.is_dir() {
+            MalakaError::DirectoryNotSupported
+        } else {
+            MalakaError::Io(err)
+        }
+    })?;
+    let input = validate_unlock_file_handle(input_path, &input_file)?;
 
-    let mut reader = BufReader::new(File::open(input_path)?);
+    let mut reader = BufReader::new(input_file);
     let header_bytes = read_header_exact(&mut reader)?;
     let header = HeaderInfo::from_bytes(&header_bytes)?;
-    header.validate_limits()?;
 
     if header.auth_mode != AuthMode::Passphrase {
         return Err(MalakaError::AuthModeNotImplemented {
@@ -412,15 +440,21 @@ where
     let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
 
     // Authenticate and decode Chunk 0 before touching disk for the output temp file.
-    let original_basename =
-        read_and_decrypt_metadata(&mut reader, &cipher, &header.nonce_prefix, &header_bytes)?;
+    let original_basename = read_and_decrypt_metadata(
+        &mut reader,
+        &cipher,
+        &header.nonce_prefix,
+        &header_bytes,
+        header.chunk_size,
+    )?;
 
-    let (temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
-    let mut writer = BufWriter::new(temp_file);
+    // Write directly to the temp file handle (no BufWriter) so plaintext chunks never sit
+    // in an un-zeroized standard library heap buffer.
+    let (mut temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
 
     decrypt_payload_chunks(
         &mut reader,
-        &mut writer,
+        &mut temp_file,
         &cipher,
         &header,
         &header_bytes,
@@ -429,12 +463,8 @@ where
         &mut on_progress,
     )?;
 
-    writer.flush()?;
-    let file = writer
-        .into_inner()
-        .map_err(|err| MalakaError::Io(err.into_error()))?;
-    file.sync_all()?;
-    drop(file);
+    temp_file.sync_all()?;
+    drop(temp_file);
 
     check_cancelled(cancel)?;
     on_progress(ProgressUpdate {
@@ -451,9 +481,13 @@ fn read_and_decrypt_metadata<R: Read>(
     cipher: &XChaCha20Poly1305,
     nonce_prefix: &[u8; 16],
     header_bytes: &[u8; HEADER_SIZE],
+    chunk_size: u32,
 ) -> Result<String, MalakaError> {
     let ct_len = read_opt_u32_le(reader)?.ok_or(MalakaError::UnexpectedEof)?;
-    if !(MIN_CHUNK0_CT_LEN..=MAX_CHUNK0_CT_LEN).contains(&ct_len) {
+    let max_chunk0_ct = chunk_size
+        .saturating_add(TAG_LEN_U32)
+        .min(MAX_CHUNK0_CT_LEN);
+    if !(MIN_CHUNK0_CT_LEN..=max_chunk0_ct).contains(&ct_len) {
         return Err(MalakaError::InvalidChunkLength { length: ct_len });
     }
 
@@ -494,11 +528,10 @@ fn decrypt_payload_chunks<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<(), MalakaError> {
-    let tag_len_u32 = u32::try_from(POLY1305_TAG_LEN).unwrap_or(16);
     let max_ct_len =
         header
             .chunk_size
-            .checked_add(tag_len_u32)
+            .checked_add(TAG_LEN_U32)
             .ok_or(MalakaError::InvalidHeaderParams {
                 reason: "chunk_size overflow",
             })?;
@@ -518,7 +551,7 @@ fn decrypt_payload_chunks<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
 
     while let Some(ct_len) = maybe_ct_len {
         check_cancelled(cancel)?;
-        if ct_len < tag_len_u32 || ct_len > max_ct_len {
+        if ct_len < TAG_LEN_U32 || ct_len > max_ct_len {
             return Err(MalakaError::InvalidChunkLength { length: ct_len });
         }
 
@@ -541,6 +574,13 @@ fn decrypt_payload_chunks<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
             ChunkKind::Intermediate
         };
 
+        if matches!(kind, ChunkKind::Intermediate) && ct_len == TAG_LEN_U32 {
+            return Err(MalakaError::InvalidChunkLength { length: ct_len });
+        }
+        if matches!(kind, ChunkKind::Final) && chunk_index > 1 && ct_len == TAG_LEN_U32 {
+            return Err(MalakaError::InvalidChunkLength { length: ct_len });
+        }
+
         let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, chunk_index, kind)?;
         let nonce = XNonce::from(nonce_bytes);
         cipher
@@ -548,7 +588,9 @@ fn decrypt_payload_chunks<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
             .map_err(|_| MalakaError::AuthenticationFailed)?;
 
         writer.write_all(&buf)?;
-        let plain_len = u64::try_from(buf.len()).unwrap_or(0);
+        let plain_len = u64::try_from(buf.len()).map_err(|_| MalakaError::InvalidHeaderParams {
+            reason: "decrypted chunk exceeds u64",
+        })?;
         bytes_processed = bytes_processed.saturating_add(plain_len);
         on_progress(ProgressUpdate {
             stage: OperationStage::Decrypting,
@@ -1132,7 +1174,7 @@ mod tests {
         let src = dir.join("cancel.bin");
         fs::write(&src, vec![0x33_u8; 4096]).expect("write source");
         let pass = Passphrase::new("cancel-pass");
-        let header = fast_header(512, AuthMode::Passphrase);
+        let header = fast_header(1024, AuthMode::Passphrase);
 
         let cancel_enc = AtomicBool::new(false);
         let enc = encrypt_file_with_header(&src, &pass, &header, &cancel_enc, |p| {
@@ -1175,7 +1217,7 @@ mod tests {
         #[test]
         fn proptest_fast_kdf_roundtrip_arbitrary_bytes_and_chunk_sizes(
             payload in prop::collection::vec(any::<u8>(), 0..=4096),
-            chunk_size in 64_u32..=1024_u32,
+            chunk_size in 1024_u32..=4096_u32,
         ) {
             let dir = test_dir("prop_fast");
             let src = dir.join("data.bin");
@@ -1199,5 +1241,104 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn rejects_empty_non_final_and_empty_trailing_final_chunks() {
+        let dir = test_dir("empty_chunk_rules");
+        let pass = Passphrase::new("chunk-rules-pass");
+        let header = fast_header(1024, AuthMode::Passphrase);
+        let key = derive_key(&pass, &header).expect("derive key");
+        let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+        let header_bytes = header.to_bytes();
+
+        let encode_meta = || {
+            let name = b"msg.txt";
+            let mut meta = Zeroizing::new(Vec::new());
+            meta.extend_from_slice(&u16::try_from(name.len()).expect("u16").to_le_bytes());
+            meta.extend_from_slice(name);
+            let mut out = Vec::from(header_bytes);
+            write_encrypted_chunk(
+                &mut out,
+                &cipher,
+                &header.nonce_prefix,
+                &header_bytes,
+                0,
+                ChunkKind::Intermediate,
+                &mut meta,
+            )
+            .expect("write meta");
+            out
+        };
+
+        // Empty intermediate chunk at i=1 followed by final "hi" at i=2 must fail.
+        let mut bad_intermediate = encode_meta();
+        let mut empty_mid = Zeroizing::new(Vec::new());
+        write_encrypted_chunk(
+            &mut bad_intermediate,
+            &cipher,
+            &header.nonce_prefix,
+            &header_bytes,
+            1,
+            ChunkKind::Intermediate,
+            &mut empty_mid,
+        )
+        .expect("write empty intermediate");
+        let mut hi = Zeroizing::new(b"hi".to_vec());
+        write_encrypted_chunk(
+            &mut bad_intermediate,
+            &cipher,
+            &header.nonce_prefix,
+            &header_bytes,
+            2,
+            ChunkKind::Final,
+            &mut hi,
+        )
+        .expect("write final");
+        let p_mid = dir.join("empty_mid.mlk");
+        fs::write(&p_mid, bad_intermediate).expect("write fixture");
+        assert!(
+            matches!(
+                decrypt_file(&p_mid, &pass),
+                Err(MalakaError::InvalidChunkLength { .. })
+            ),
+            "empty intermediate chunk must be rejected"
+        );
+
+        // Non-empty i=1 followed by empty final at i=2 must fail.
+        let mut bad_final = encode_meta();
+        let mut hi2 = Zeroizing::new(b"hi".to_vec());
+        write_encrypted_chunk(
+            &mut bad_final,
+            &cipher,
+            &header.nonce_prefix,
+            &header_bytes,
+            1,
+            ChunkKind::Intermediate,
+            &mut hi2,
+        )
+        .expect("write i=1");
+        let mut empty_final = Zeroizing::new(Vec::new());
+        write_encrypted_chunk(
+            &mut bad_final,
+            &cipher,
+            &header.nonce_prefix,
+            &header_bytes,
+            2,
+            ChunkKind::Final,
+            &mut empty_final,
+        )
+        .expect("write empty final i=2");
+        let p_fin = dir.join("empty_fin_gt1.mlk");
+        fs::write(&p_fin, bad_final).expect("write fixture");
+        assert!(
+            matches!(
+                decrypt_file(&p_fin, &pass),
+                Err(MalakaError::InvalidChunkLength { .. })
+            ),
+            "empty final chunk at i>1 must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

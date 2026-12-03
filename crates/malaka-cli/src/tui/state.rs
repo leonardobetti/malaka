@@ -493,7 +493,7 @@ impl AppState {
 
     /// Reloads entries for `self.current_dir` and refreshes the live header preview.
     pub(crate) fn reload_directory(&mut self) {
-        self.entries = load_directory_entries(&self.current_dir);
+        self.entries = load_directory_entries(&self.current_dir, self.mode);
         if self.selected_index >= self.entries.len() {
             self.selected_index = self.entries.len().saturating_sub(1);
         }
@@ -531,12 +531,12 @@ impl AppState {
         }
     }
 
-    /// Switches mode tab and updates preview state.
+    /// Switches mode tab, reloads filtered directory entries, and updates preview state.
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         if self.mode != mode {
             self.mode = mode;
             self.status_banner = None;
-            self.refresh_preview_for_selection();
+            self.reload_directory();
         }
     }
 
@@ -1165,7 +1165,7 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
-fn load_directory_entries(dir: &Path) -> Vec<DirEntryItem> {
+fn load_directory_entries(dir: &Path, mode: Mode) -> Vec<DirEntryItem> {
     let mut items = Vec::new();
     if let Some(parent) = dir.parent() {
         items.push(DirEntryItem {
@@ -1181,6 +1181,7 @@ fn load_directory_entries(dir: &Path) -> Vec<DirEntryItem> {
         return items;
     };
 
+    let mlk_only = matches!(mode, Mode::Decrypt | Mode::Inspect);
     let mut children = Vec::new();
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -1200,6 +1201,9 @@ fn load_directory_entries(dir: &Path) -> Vec<DirEntryItem> {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("mlk"));
+        if mlk_only && kind == EntryKind::File && !is_mlk {
+            continue;
+        }
         children.push(DirEntryItem {
             name,
             path,
@@ -1457,6 +1461,39 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(matches!(state.screen, Screen::Browse));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypt_mode_lists_only_directories_and_mlk_files() {
+        let dir = temp_dir("decrypt_filter");
+        fs::create_dir_all(dir.join("sub_vault")).expect("create subdir");
+        File::create(dir.join("notes.txt")).expect("create notes.txt");
+        File::create(dir.join("photo.png")).expect("create photo.png");
+        File::create(dir.join("secret.mlk")).expect("create secret.mlk");
+        File::create(dir.join("ARCHIVE.MLK")).expect("create ARCHIVE.MLK");
+
+        let mut state = AppState::new(dir.clone());
+        let encrypt_names: Vec<&str> = state.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(encrypt_names.contains(&"notes.txt"));
+        assert!(encrypt_names.contains(&"photo.png"));
+        assert!(encrypt_names.contains(&"secret.mlk"));
+        assert!(encrypt_names.contains(&"sub_vault"));
+
+        state.set_mode(Mode::Decrypt);
+        let decrypt_names: Vec<&str> = state.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(decrypt_names.contains(&".."));
+        assert!(decrypt_names.contains(&"sub_vault"));
+        assert!(decrypt_names.contains(&"secret.mlk"));
+        assert!(decrypt_names.contains(&"ARCHIVE.MLK"));
+        assert!(!decrypt_names.contains(&"notes.txt"));
+        assert!(!decrypt_names.contains(&"photo.png"));
+
+        state.set_mode(Mode::Encrypt);
+        let restored_names: Vec<&str> = state.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(restored_names.contains(&"notes.txt"));
+        assert!(restored_names.contains(&"photo.png"));
 
         let _ = fs::remove_dir_all(&dir);
     }

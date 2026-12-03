@@ -49,6 +49,9 @@ pub const MAX_ARGON2_P_COST: u32 = 64;
 /// Maximum permitted chunk size in bytes on decrypt (16 MiB) to prevent memory exhaustion.
 pub const MAX_CHUNK_SIZE: u32 = 16 * 1024 * 1024;
 
+/// Minimum permitted chunk size in bytes (1 KiB) per `.mlk` v1 specification.
+pub const MIN_CHUNK_SIZE: u32 = 1024;
+
 /// Authentication mode encoded in byte 5 of the `.mlk` v1 header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -63,6 +66,7 @@ pub enum AuthMode {
 
 impl AuthMode {
     /// Returns the wire byte representation for this authentication mode.
+    #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Passphrase => 1,
@@ -95,7 +99,7 @@ impl fmt::Display for AuthMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Passphrase => f.write_str("Passphrase"),
-            Self::Fido2 => f.write_str("FIDO2"),
+            Self::Fido2 => f.write_str("FIDO2-HMAC"),
             Self::Pin => f.write_str("PIN"),
         }
     }
@@ -111,6 +115,7 @@ pub enum KdfId {
 
 impl KdfId {
     /// Returns the wire byte representation for this KDF identifier.
+    #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::Argon2id => 1,
@@ -153,6 +158,7 @@ pub enum CipherId {
 
 impl CipherId {
     /// Returns the wire byte representation for this cipher identifier.
+    #[must_use]
     pub const fn as_u8(self) -> u8 {
         match self {
             Self::XChaCha20Poly1305 => 1,
@@ -318,7 +324,7 @@ impl HeaderInfo {
         let mut nonce_prefix = [0_u8; NONCE_PREFIX_LEN];
         nonce_prefix.copy_from_slice(&bytes[40..56]);
 
-        Ok(Self {
+        let header = Self {
             version,
             auth_mode,
             kdf_id,
@@ -329,7 +335,9 @@ impl HeaderInfo {
             chunk_size,
             salt,
             nonce_prefix,
-        })
+        };
+        header.validate_limits()?;
+        Ok(header)
     }
 
     /// Validates header KDF and chunk-size parameters against DoS-safe bounds.
@@ -355,7 +363,7 @@ impl HeaderInfo {
                 reason: "argon2_t_cost out of bounds",
             });
         }
-        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
+        if self.chunk_size < MIN_CHUNK_SIZE || self.chunk_size > MAX_CHUNK_SIZE {
             return Err(MalakaError::InvalidHeaderParams {
                 reason: "chunk_size out of bounds",
             });
@@ -507,13 +515,27 @@ mod tests {
         );
 
         let mut bad_chunk = HeaderInfo::new_v1_passphrase([1; 16], [2; 16]);
-        bad_chunk.chunk_size = 0;
+        bad_chunk.chunk_size = 512;
         assert!(
             matches!(
                 bad_chunk.validate_limits(),
                 Err(MalakaError::InvalidHeaderParams { .. })
             ),
-            "zero chunk_size must fail validation"
+            "sub-1024 chunk_size must fail validation"
+        );
+
+        let raw_bad_mem = bad_mem.to_bytes();
+        assert!(
+            matches!(
+                inspect_reader(Cursor::new(raw_bad_mem)),
+                Err(MalakaError::InvalidHeaderParams { .. })
+            ),
+            "inspect_reader must enforce DoS bounds"
+        );
+        assert_eq!(
+            AuthMode::Fido2.to_string(),
+            "FIDO2-HMAC",
+            "AuthMode::Fido2 Display must match SPEC.md"
         );
     }
 }
