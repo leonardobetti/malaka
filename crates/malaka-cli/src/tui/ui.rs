@@ -46,7 +46,13 @@ pub(crate) fn render(frame: &mut Frame<'_>, state: &mut AppState) {
     if let Some(banner) = &state.status_banner {
         render_status_banner(frame, chunks[3], banner.level, &banner.text);
     }
-    render_footer(frame, chunks[4], &state.screen, state.browse_focus);
+    render_footer(
+        frame,
+        chunks[4],
+        &state.screen,
+        state.mode,
+        state.browse_focus,
+    );
 
     match &mut state.screen {
         Screen::Completed(done) => render_completion_modal(frame, area, done),
@@ -68,7 +74,7 @@ fn render_header_banner(frame: &mut Frame<'_>, area: Rect) {
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "Offline .mlk v1 Vault",
+            "Offline .mlk Vault",
             Style::default()
                 .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
@@ -380,26 +386,26 @@ fn render_mode_help_preview(frame: &mut Frame<'_>, area: Rect, mode: Mode) {
             INDIGO,
             vec![
                 Line::from(Span::styled(
-                    "Select a single file to lock into .mlk",
+                    "Select a file or folder to lock into .mlk",
                     Style::default()
                         .fg(TEXT_PRIMARY)
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "• Hides original name & extension inside encrypted metadata",
+                    "• Enter selects a file or opens a folder; Space locks a folder",
                     Style::default().fg(TEXT_MUTED),
                 )),
                 Line::from(Span::styled(
-                    "• Max file size: 1 GiB (folders rejected)",
+                    "• Hides original name & structure with smart auto-compression",
                     Style::default().fg(TEXT_MUTED),
                 )),
                 Line::from(Span::styled(
-                    "• Collision-safe: auto-suffixes if output exists",
+                    "• Max payload size: 1 GiB (collision-safe output naming)",
                     Style::default().fg(TEXT_MUTED),
                 )),
                 Line::from(Span::styled(
-                    "• Original file is NEVER modified or deleted",
+                    "• Original file or folder is NEVER modified or deleted",
                     Style::default().fg(EMERALD),
                 )),
             ],
@@ -467,6 +473,9 @@ fn render_passphrase_prompt(frame: &mut Frame<'_>, area: Rect, prompt: &Passphra
         OperationKind::Decrypt => EMERALD,
     };
     let title = match prompt.kind {
+        OperationKind::Encrypt if prompt.dir_file_count.is_some() => {
+            "Lock Folder — Passphrase & Strength"
+        }
         OperationKind::Encrypt => "Lock File — Passphrase & Strength",
         OperationKind::Decrypt => "Unlock .mlk File — Enter Passphrase",
     };
@@ -540,17 +549,25 @@ fn render_prompt_summary(frame: &mut Frame<'_>, area: Rect, prompt: &PassphraseP
                 .output_preview
                 .as_ref()
                 .map_or_else(String::new, |p| p.display().to_string());
+            let input_summary = match prompt.dir_file_count {
+                Some(count) => {
+                    let noun = if count == 1 { "file" } else { "files" };
+                    format!(
+                        "{}  [DIR · {count} {noun} · {}]",
+                        prompt.input_path.display(),
+                        format_bytes(prompt.file_size)
+                    )
+                }
+                None => format!(
+                    "{} ({})",
+                    prompt.input_path.display(),
+                    format_bytes(prompt.file_size)
+                ),
+            };
             let summary = Paragraph::new(vec![
                 Line::from(vec![
                     Span::styled("Input:  ", Style::default().fg(TEXT_MUTED)),
-                    Span::styled(
-                        format!(
-                            "{} ({})",
-                            prompt.input_path.display(),
-                            format_bytes(prompt.file_size)
-                        ),
-                        Style::default().fg(TEXT_PRIMARY),
-                    ),
+                    Span::styled(input_summary, Style::default().fg(TEXT_PRIMARY)),
                 ]),
                 Line::from(vec![
                     Span::styled("Output: ", Style::default().fg(TEXT_MUTED)),
@@ -720,6 +737,7 @@ fn render_inline_prompt_error(frame: &mut Frame<'_>, area: Rect, error: Option<&
 
 fn render_processing(frame: &mut Frame<'_>, area: Rect, proc_state: &ProcessingState) {
     let title = match proc_state.kind {
+        OperationKind::Encrypt if proc_state.input_path.is_dir() => "Encrypting Folder...",
         OperationKind::Encrypt => "Encrypting File...",
         OperationKind::Decrypt => "Decrypting .mlk File...",
     };
@@ -923,10 +941,15 @@ fn render_completion_modal(frame: &mut Frame<'_>, area: Rect, done: &mut Complet
         rows[0],
     );
 
+    let untouched_msg = if done.kind == OperationKind::Encrypt && done.input_path.is_dir() {
+        "Original folder left untouched in its folder."
+    } else {
+        "Original file left untouched in its folder."
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
-                "Original file left untouched in its folder.",
+                untouched_msg,
                 Style::default().fg(EMERALD).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
@@ -1016,9 +1039,18 @@ fn render_status_banner(frame: &mut Frame<'_>, area: Rect, level: BannerLevel, t
     frame.render_widget(widget, area);
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, screen: &Screen, browse_focus: BrowseFocus) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    screen: &Screen,
+    mode: Mode,
+    browse_focus: BrowseFocus,
+) {
     let hints = match screen {
         Screen::Browse => match browse_focus {
+            BrowseFocus::FileList if mode == Mode::Encrypt => {
+                "[Tab / ←→] Switch  [↑↓] Move  [Enter] Open/Select  [Space] Lock Folder  [p] Path  [Esc/q] Quit"
+            }
             BrowseFocus::FileList => {
                 "[Tab / ←→] Switch  [↑↓] Move  [Enter] Select  [p] Path  [Esc/q] Quit"
             }

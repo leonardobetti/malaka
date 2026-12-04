@@ -2,15 +2,16 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use malaka_core::CompressionPolicy;
 
 /// Top-level CLI parser for Malaka.
 #[derive(Debug, Parser)]
 #[command(
     name = "malaka-cli",
     version,
-    about = "100% offline .mlk file encryption, decryption, and inspection",
-    long_about = "Malaka encrypts and decrypts single files offline using Argon2id and chunked XChaCha20-Poly1305.\nRun without arguments or use `malaka-cli tui` to open the colorful interactive TUI."
+    about = "100% offline .mlk file and folder encryption, decryption, and inspection",
+    long_about = "Malaka encrypts and decrypts files and folders offline using Argon2id and chunked XChaCha20-Poly1305.\nRun without arguments or use `malaka-cli tui` to open the colorful interactive TUI."
 )]
 pub(crate) struct Cli {
     /// Optional subcommand; launches the interactive TUI when omitted.
@@ -21,7 +22,7 @@ pub(crate) struct Cli {
 /// Supported Malaka CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Encrypt a single file into a sibling .mlk container, leaving the original untouched.
+    /// Encrypt a file or folder into a sibling .mlk container, leaving the original untouched.
     Lock(LockArgs),
     /// Decrypt an .mlk container back to its original filename, leaving the .mlk untouched.
     Unlock(UnlockArgs),
@@ -31,11 +32,40 @@ pub(crate) enum Command {
     Tui(TuiArgs),
 }
 
+/// Compression policy flag values for `malaka lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub(crate) enum CompressionArg {
+    /// Skip already-compressed single files; Deflate level 6 for compressible files and folders.
+    #[default]
+    Auto,
+    /// Always compress with Deflate level 6.
+    Balanced,
+    /// Always compress with Deflate level 9 (maximum compression).
+    Max,
+    /// Disable compression.
+    None,
+}
+
+impl From<CompressionArg> for CompressionPolicy {
+    fn from(arg: CompressionArg) -> Self {
+        match arg {
+            CompressionArg::Auto => Self::Auto,
+            CompressionArg::Balanced => Self::Balanced,
+            CompressionArg::Max => Self::Max,
+            CompressionArg::None => Self::None,
+        }
+    }
+}
+
 /// Arguments for `malaka lock`.
 #[derive(Debug, Args)]
 pub(crate) struct LockArgs {
-    /// Path to the input file to encrypt.
+    /// Path to the input file or folder to encrypt.
     pub(crate) file: PathBuf,
+
+    /// Compression policy applied before encryption.
+    #[arg(long, value_enum, default_value_t = CompressionArg::Auto)]
+    pub(crate) compression: CompressionArg,
 
     /// Read the passphrase from stdin instead of an interactive no-echo prompt.
     ///
@@ -99,9 +129,31 @@ mod tests {
         match cli.command {
             Some(Command::Lock(args)) => {
                 assert_eq!(args.file, PathBuf::from("alice.png"));
+                assert_eq!(args.compression, CompressionArg::Auto);
                 assert!(args.passphrase_stdin);
             }
             other => panic!("expected Lock command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_lock_compression_variants() {
+        for (flag_val, expected) in [
+            ("auto", CompressionArg::Auto),
+            ("balanced", CompressionArg::Balanced),
+            ("max", CompressionArg::Max),
+            ("none", CompressionArg::None),
+        ] {
+            let cli = Cli::try_parse_from(["malaka", "lock", "folder", "--compression", flag_val])
+                .expect("lock compression flag should parse");
+            match cli.command {
+                Some(Command::Lock(args)) => {
+                    assert_eq!(args.file, PathBuf::from("folder"));
+                    assert_eq!(args.compression, expected);
+                    assert!(!args.passphrase_stdin);
+                }
+                other => panic!("expected Lock command, got {other:?}"),
+            }
         }
     }
 

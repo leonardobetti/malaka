@@ -162,10 +162,13 @@ pub fn validate_decrypted_basename(name: &str) -> Result<&str, MalakaError> {
     Ok(name)
 }
 
-/// Resolves a collision-free output path for locking `input_path` (e.g. `alice.png` -> `alice.mlk`).
+/// Resolves a collision-free output path for locking `input_path`.
 ///
-/// Handles dotfiles cleanly (`.bashrc` -> `.bashrc.mlk`) and appends deterministic
-/// collision suffixes (`alice (1).mlk`, `alice (2).mlk`, ...) without overwriting existing files.
+/// For regular files, strips the final extension (`alice.png` -> `alice.mlk`) while preserving
+/// dotfiles (`.bashrc` -> `.bashrc.mlk`). For directories, appends `.mlk` directly to the full
+/// directory name (`v1.0` -> `v1.0.mlk`, `my-folder` -> `my-folder.mlk`).
+/// Appends deterministic collision suffixes (`alice (1).mlk`, `alice (2).mlk`, ...) without
+/// overwriting existing files.
 ///
 /// # Errors
 ///
@@ -184,11 +187,16 @@ pub fn resolve_lock_output_path(input_path: &Path) -> Result<PathBuf, MalakaErro
             reason: "input path has no valid UTF-8 filename",
         })?;
 
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|os| os.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(file_name);
+    let is_dir = fs::symlink_metadata(input_path).is_ok_and(|meta| meta.is_dir());
+    let stem = if is_dir {
+        file_name
+    } else {
+        Path::new(file_name)
+            .file_stem()
+            .and_then(|os| os.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(file_name)
+    };
 
     resolve_collision_free_path(parent_dir, stem, Some(MLK_EXTENSION))
 }
@@ -206,6 +214,20 @@ pub fn resolve_unlock_output_path(dir: &Path, basename: &str) -> Result<PathBuf,
     let safe_name = validate_decrypted_basename(basename)?;
     let (stem, ext) = split_stem_and_extension(safe_name);
     resolve_collision_free_path(dir, stem, ext)
+}
+
+/// Resolves a collision-free output directory path in `dir` for a validated decrypted `dir_name`.
+///
+/// Unlike [`resolve_unlock_output_path`], directory names are never split on `.` so names such as
+/// `v1.0` collide as `v1.0 (1)` rather than `v1 (1).0`.
+///
+/// # Errors
+///
+/// Returns [`MalakaError::InvalidFilename`] if `dir_name` fails safety validation, or
+/// [`MalakaError::OutputCollisionExhausted`] if no free candidate path is found.
+pub fn resolve_unlock_directory_path(dir: &Path, dir_name: &str) -> Result<PathBuf, MalakaError> {
+    let safe_name = validate_decrypted_basename(dir_name)?;
+    resolve_collision_free_path(dir, safe_name, None)
 }
 
 fn split_stem_and_extension(file_name: &str) -> (&str, Option<&str>) {
@@ -403,6 +425,38 @@ mod tests {
             .expect("extend sparse file to exact 1 GiB");
         let validated = validate_lock_input(&exact_limit).expect("exact 1 GiB file should pass");
         assert_eq!(validated.size_bytes, MAX_FILE_SIZE, "size mismatch");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_directory_lock_and_unlock_paths_without_splitting_dots() {
+        let dir = temp_dir("dir_naming");
+        let dotted_dir = dir.join("v1.0");
+        fs::create_dir_all(&dotted_dir).expect("create v1.0 dir");
+
+        assert_eq!(
+            resolve_lock_output_path(&dotted_dir).expect("resolve dir lock path"),
+            dir.join("v1.0.mlk"),
+            "dotted directory should append .mlk without stripping .0"
+        );
+        File::create(dir.join("v1.0.mlk")).expect("create v1.0.mlk");
+        assert_eq!(
+            resolve_lock_output_path(&dotted_dir).expect("resolve collided dir lock path"),
+            dir.join("v1.0 (1).mlk"),
+            "collided dotted directory lock should auto-suffix"
+        );
+
+        assert_eq!(
+            resolve_unlock_directory_path(&dir, "v1.0").expect("resolve collided dir unlock path"),
+            dir.join("v1.0 (1)"),
+            "collided dotted directory unlock must not split on dot"
+        );
+        assert_eq!(
+            resolve_unlock_directory_path(&dir, "fresh-dir").expect("resolve fresh dir unlock"),
+            dir.join("fresh-dir"),
+            "non-colliding directory unlock should keep original name"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

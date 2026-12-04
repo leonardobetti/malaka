@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, bail};
 use malaka_core::naming::validate_lock_input;
 use malaka_core::{
-    AuthMode, HeaderInfo, OperationStage, Passphrase, PassphraseStrength, ProgressUpdate,
-    decrypt_file_with_progress, encrypt_file_with_progress, evaluate_passphrase, inspect_file,
-    resolve_lock_output_path,
+    AuthMode, EncryptOptions, HeaderInfo, OperationStage, Passphrase, PassphraseStrength,
+    ProgressUpdate, decrypt_file_with_progress, encrypt_path_with_options, evaluate_passphrase,
+    inspect_file, resolve_lock_output_path, scan_directory,
 };
 use zeroize::Zeroizing;
 
@@ -83,10 +83,32 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Executes `malaka lock <file>`.
+/// Target kind for `malaka lock` status and completion messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockTargetKind {
+    File,
+    Folder,
+}
+
+/// Executes `malaka lock <file-or-dir>`.
 pub(crate) fn run_lock(args: &crate::cli::LockArgs) -> anyhow::Result<()> {
-    let input_info = validate_lock_input(&args.file)
-        .with_context(|| format!("cannot lock '{}'", args.file.display()))?;
+    let target_kind = if std::fs::metadata(&args.file).is_ok_and(|meta| meta.is_dir()) {
+        LockTargetKind::Folder
+    } else {
+        LockTargetKind::File
+    };
+    let (size_bytes, dir_file_count) = match target_kind {
+        LockTargetKind::Folder => {
+            let scan = scan_directory(&args.file)
+                .with_context(|| format!("cannot lock '{}'", args.file.display()))?;
+            (scan.total_bytes, Some(scan.file_count))
+        }
+        LockTargetKind::File => {
+            let input_info = validate_lock_input(&args.file)
+                .with_context(|| format!("cannot lock '{}'", args.file.display()))?;
+            (input_info.size_bytes, None)
+        }
+    };
     let preview_out = resolve_lock_output_path(&args.file)
         .with_context(|| format!("cannot resolve output path for '{}'", args.file.display()))?;
 
@@ -94,7 +116,8 @@ pub(crate) fn run_lock(args: &crate::cli::LockArgs) -> anyhow::Result<()> {
     print_lock_header(
         &args.file,
         &preview_out,
-        input_info.size_bytes,
+        size_bytes,
+        dir_file_count,
         stderr_color,
     );
 
@@ -105,15 +128,16 @@ pub(crate) fn run_lock(args: &crate::cli::LockArgs) -> anyhow::Result<()> {
     };
     let passphrase = read_lock_passphrase(source, stderr_color)?;
 
+    let options = EncryptOptions::new(args.compression.into());
     let cancel = AtomicBool::new(false);
     let mut progress_printer = CliProgressPrinter::new(stderr_color);
-    let out_path = encrypt_file_with_progress(&args.file, &passphrase, &cancel, |update| {
+    let out_path = encrypt_path_with_options(&args.file, &passphrase, options, &cancel, |update| {
         progress_printer.update(update);
     })
     .with_context(|| format!("encryption failed for '{}'", args.file.display()))?;
     progress_printer.finish();
 
-    print_lock_completion(&out_path, &args.file);
+    print_lock_completion(&out_path, &args.file, target_kind);
     Ok(())
 }
 
@@ -258,10 +282,14 @@ fn print_detected_key_type(key_type: &str) {
     clippy::print_stdout,
     reason = "intentional stdout completion output for malaka lock"
 )]
-fn print_lock_completion(out_path: &Path, original_path: &Path) {
+fn print_lock_completion(out_path: &Path, original_path: &Path, target_kind: LockTargetKind) {
     println!("Locked: {}", out_path.display());
+    let kind_label = match target_kind {
+        LockTargetKind::File => "file",
+        LockTargetKind::Folder => "folder",
+    };
     println!(
-        "Note: Original file left untouched at {}",
+        "Note: Original {kind_label} left untouched at {}",
         original_path.display()
     );
 }
@@ -271,7 +299,11 @@ fn print_lock_completion(out_path: &Path, original_path: &Path) {
     reason = "intentional stdout completion output for malaka unlock"
 )]
 fn print_unlock_completion(out_path: &Path, original_mlk: &Path) {
-    println!("Unlocked: {}", out_path.display());
+    if out_path.is_dir() {
+        println!("Unlocked folder: {}", out_path.display());
+    } else {
+        println!("Unlocked: {}", out_path.display());
+    }
     println!(
         "Note: Original .mlk file left untouched at {}",
         original_mlk.display()
@@ -282,19 +314,30 @@ fn print_unlock_completion(out_path: &Path, original_mlk: &Path) {
     clippy::print_stderr,
     reason = "intentional stderr status banner before passphrase prompt"
 )]
-fn print_lock_header(input: &Path, preview_output: &Path, size_bytes: u64, color: ColorMode) {
+fn print_lock_header(
+    input: &Path,
+    preview_output: &Path,
+    size_bytes: u64,
+    dir_file_count: Option<usize>,
+    color: ColorMode,
+) {
     let size = format_bytes(size_bytes);
+    let summary = match dir_file_count {
+        Some(1) => format!("1 file, {size}"),
+        Some(count) => format!("{count} files, {size}"),
+        None => size,
+    };
     match color {
         ColorMode::Ansi => {
             eprintln!(
-                "\x1b[1;36mMalaka Lock\x1b[0m  {} ({size}) -> \x1b[32m{}\x1b[0m",
+                "\x1b[1;36mMalaka Lock\x1b[0m  {} ({summary}) -> \x1b[32m{}\x1b[0m",
                 input.display(),
                 preview_output.display()
             );
         }
         ColorMode::Plain => {
             eprintln!(
-                "Malaka Lock  {} ({size}) -> {}",
+                "Malaka Lock  {} ({summary}) -> {}",
                 input.display(),
                 preview_output.display()
             );

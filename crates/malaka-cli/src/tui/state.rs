@@ -12,9 +12,9 @@ use std::thread;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use malaka_core::naming::validate_lock_input;
 use malaka_core::{
-    AuthMode, HeaderInfo, MalakaError, OperationStage, Passphrase, PassphraseStrength,
-    ProgressUpdate, decrypt_file_with_progress, encrypt_file_with_progress, evaluate_passphrase,
-    inspect_file, resolve_lock_output_path,
+    AuthMode, DirectoryScan, EncryptOptions, HeaderInfo, MalakaError, OperationStage, Passphrase,
+    PassphraseStrength, ProgressUpdate, decrypt_file_with_progress, encrypt_path_with_options,
+    evaluate_passphrase, inspect_file, resolve_lock_output_path, scan_directory,
 };
 use ratatui::layout::Rect;
 use zeroize::Zeroizing;
@@ -161,10 +161,12 @@ pub(crate) enum HeaderPreview {
 pub(crate) struct PassphrasePromptState {
     /// Encrypt or Decrypt operation.
     pub(crate) kind: OperationKind,
-    /// Selected input file path.
+    /// Selected input file or folder path.
     pub(crate) input_path: PathBuf,
-    /// Input file size in bytes.
+    /// Input file size (or total scanned directory bytes) in bytes.
     pub(crate) file_size: u64,
+    /// File count when encrypting a directory (`None` for single files).
+    pub(crate) dir_file_count: Option<usize>,
     /// Preview output path for Encrypt.
     pub(crate) output_preview: Option<PathBuf>,
     /// Inspected `.mlk` header for Decrypt (provides the Key Type badge).
@@ -189,6 +191,7 @@ impl fmt::Debug for PassphrasePromptState {
             .field("kind", &self.kind)
             .field("input_path", &self.input_path)
             .field("file_size", &self.file_size)
+            .field("dir_file_count", &self.dir_file_count)
             .field("output_preview", &self.output_preview)
             .field("header_info", &self.header_info)
             .field("passphrase", &"[REDACTED]")
@@ -201,11 +204,17 @@ impl fmt::Debug for PassphrasePromptState {
 }
 
 impl PassphrasePromptState {
-    fn new_encrypt(input_path: PathBuf, file_size: u64, output_preview: PathBuf) -> Self {
+    fn new_encrypt(
+        input_path: PathBuf,
+        file_size: u64,
+        dir_file_count: Option<usize>,
+        output_preview: PathBuf,
+    ) -> Self {
         Self {
             kind: OperationKind::Encrypt,
             input_path,
             file_size,
+            dir_file_count,
             output_preview: Some(output_preview),
             header_info: None,
             passphrase: Zeroizing::new(String::with_capacity(256)),
@@ -217,11 +226,21 @@ impl PassphrasePromptState {
         }
     }
 
+    fn new_encrypt_dir(input_path: PathBuf, scan: &DirectoryScan, output_preview: PathBuf) -> Self {
+        Self::new_encrypt(
+            input_path,
+            scan.total_bytes,
+            Some(scan.file_count),
+            output_preview,
+        )
+    }
+
     fn new_decrypt(input_path: PathBuf, file_size: u64, header_info: HeaderInfo) -> Self {
         Self {
             kind: OperationKind::Decrypt,
             input_path,
             file_size,
+            dir_file_count: None,
             output_preview: None,
             header_info: Some(header_info),
             passphrase: Zeroizing::new(String::with_capacity(256)),
@@ -387,6 +406,7 @@ pub(crate) struct RetryContext {
     pub(crate) kind: OperationKind,
     pub(crate) input_path: PathBuf,
     pub(crate) file_size: u64,
+    pub(crate) dir_file_count: Option<usize>,
     pub(crate) output_preview: Option<PathBuf>,
     pub(crate) header_info: Option<HeaderInfo>,
 }
@@ -772,6 +792,13 @@ impl AppState {
                     self.reload_directory();
                 }
             }
+            KeyCode::Char(' ') if self.mode == Mode::Encrypt => {
+                if let Some(item) = self.entries.get(self.selected_index).cloned()
+                    && item.kind == EntryKind::Directory
+                {
+                    self.begin_encrypt_directory(&item.path);
+                }
+            }
             KeyCode::Enter => {
                 if let Some(item) = self.entries.get(self.selected_index).cloned() {
                     self.open_or_select_path(&item.path, SelectionOrigin::FilePicker);
@@ -805,11 +832,15 @@ impl AppState {
                     self.reload_directory();
                 }
                 SelectionOrigin::ManualInput => {
-                    self.status_banner = Some(StatusBanner {
-                        level: BannerLevel::Error,
-                        text: "Folders are not supported yet. Please select a single file."
-                            .to_owned(),
-                    });
+                    if self.mode == Mode::Encrypt {
+                        self.begin_encrypt_directory(path);
+                    } else {
+                        self.status_banner = Some(StatusBanner {
+                            level: BannerLevel::Error,
+                            text: "Folders cannot be decrypted or inspected directly. Select an .mlk file."
+                                .to_owned(),
+                        });
+                    }
                 }
             }
             return;
@@ -848,6 +879,37 @@ impl AppState {
         self.screen = Screen::EnterPassphrase(PassphrasePromptState::new_encrypt(
             path.to_path_buf(),
             validated.size_bytes,
+            None,
+            output_preview,
+        ));
+    }
+
+    fn begin_encrypt_directory(&mut self, path: &Path) {
+        let scan = match scan_directory(path) {
+            Ok(info) => info,
+            Err(err) => {
+                self.status_banner = Some(StatusBanner {
+                    level: BannerLevel::Error,
+                    text: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        let output_preview = match resolve_lock_output_path(path) {
+            Ok(out) => out,
+            Err(err) => {
+                self.status_banner = Some(StatusBanner {
+                    level: BannerLevel::Error,
+                    text: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        self.screen = Screen::EnterPassphrase(PassphrasePromptState::new_encrypt_dir(
+            path.to_path_buf(),
+            &scan,
             output_preview,
         ));
     }
@@ -1014,9 +1076,10 @@ impl AppState {
             .spawn(move || {
                 let progress_tx = tx.clone();
                 let result = match kind {
-                    OperationKind::Encrypt => encrypt_file_with_progress(
+                    OperationKind::Encrypt => encrypt_path_with_options(
                         &worker_input,
                         &passphrase,
+                        EncryptOptions::default(),
                         &worker_cancel,
                         |update| {
                             let _ = progress_tx.send(WorkerMessage::Progress(update));
@@ -1089,6 +1152,7 @@ impl AppState {
                         OperationKind::Encrypt => PassphrasePromptState::new_encrypt(
                             ctx.input_path,
                             ctx.file_size,
+                            ctx.dir_file_count,
                             ctx.output_preview
                                 .unwrap_or_else(|| PathBuf::from("output.mlk")),
                         ),
@@ -1155,19 +1219,29 @@ pub(crate) enum SelectionOrigin {
 }
 
 fn build_retry_context(kind: OperationKind, input_path: &Path) -> Option<RetryContext> {
-    let size = fs::metadata(input_path).ok()?.len();
+    let meta = fs::metadata(input_path).ok()?;
     match kind {
-        OperationKind::Encrypt => Some(RetryContext {
-            kind,
-            input_path: input_path.to_path_buf(),
-            file_size: size,
-            output_preview: Some(resolve_lock_output_path(input_path).ok()?),
-            header_info: None,
-        }),
+        OperationKind::Encrypt => {
+            let (file_size, dir_file_count) = if meta.is_dir() {
+                let scan = scan_directory(input_path).ok()?;
+                (scan.total_bytes, Some(scan.file_count))
+            } else {
+                (meta.len(), None)
+            };
+            Some(RetryContext {
+                kind,
+                input_path: input_path.to_path_buf(),
+                file_size,
+                dir_file_count,
+                output_preview: Some(resolve_lock_output_path(input_path).ok()?),
+                header_info: None,
+            })
+        }
         OperationKind::Decrypt => Some(RetryContext {
             kind,
             input_path: input_path.to_path_buf(),
-            file_size: size,
+            file_size: meta.len(),
+            dir_file_count: None,
             output_preview: None,
             header_info: Some(inspect_file(input_path).ok()?),
         }),
@@ -1423,19 +1497,86 @@ mod tests {
     }
 
     #[test]
-    fn manual_path_rejects_directory_in_encrypt_mode() {
+    fn manual_path_accepts_directory_in_encrypt_mode_and_rejects_in_decrypt_mode() {
         let dir = temp_dir("manual_dir");
         let sub = dir.join("folder");
         fs::create_dir_all(&sub).expect("create sub");
+        fs::write(sub.join("a.txt"), b"hello").expect("write a.txt");
+        fs::write(sub.join("b.txt"), b"world!").expect("write b.txt");
 
         let mut state = AppState::new(dir.clone());
+        state.open_or_select_path(&sub, SelectionOrigin::ManualInput);
+        match &state.screen {
+            Screen::EnterPassphrase(prompt) => {
+                assert_eq!(prompt.kind, OperationKind::Encrypt);
+                assert_eq!(prompt.input_path, sub);
+                assert_eq!(prompt.dir_file_count, Some(2));
+                assert_eq!(prompt.file_size, 11);
+            }
+            other => panic!("expected EnterPassphrase for folder in Encrypt mode, got {other:?}"),
+        }
+
+        // Return to Browse, switch to Decrypt mode -> directory is rejected.
+        state.handle_key(key(KeyCode::Esc));
+        state.set_mode(Mode::Decrypt);
         state.open_or_select_path(&sub, SelectionOrigin::ManualInput);
         assert!(matches!(state.screen, Screen::Browse));
         assert!(
             state
                 .status_banner
                 .as_ref()
-                .is_some_and(|b| b.text.contains("Folders are not supported"))
+                .is_some_and(|b| b.text.contains("Folders cannot be decrypted"))
+        );
+
+        // Missing path fails cleanly with error banner.
+        state.set_mode(Mode::Encrypt);
+        let missing = dir.join("does_not_exist");
+        state.open_or_select_path(&missing, SelectionOrigin::ManualInput);
+        assert!(matches!(state.screen, Screen::Browse));
+        assert!(
+            state
+                .status_banner
+                .as_ref()
+                .is_some_and(|b| b.text.contains("Cannot access"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_locks_highlighted_directory_while_enter_navigates_into_it() {
+        let dir = temp_dir("space_dir");
+        let sub = dir.join("my_docs");
+        fs::create_dir_all(&sub).expect("create sub");
+        fs::write(sub.join("note.txt"), b"secret notes").expect("write note.txt");
+
+        let mut state = AppState::new(dir.clone());
+        let dir_idx = state
+            .entries
+            .iter()
+            .position(|entry| entry.name == "my_docs" && entry.kind == EntryKind::Directory)
+            .expect("my_docs should appear in entries");
+        state.selected_index = dir_idx;
+
+        // Space selects the directory for encryption.
+        state.handle_key(key(KeyCode::Char(' ')));
+        match &state.screen {
+            Screen::EnterPassphrase(prompt) => {
+                assert_eq!(prompt.kind, OperationKind::Encrypt);
+                assert_eq!(prompt.dir_file_count, Some(1));
+                assert_eq!(prompt.file_size, 12);
+            }
+            other => panic!("expected EnterPassphrase on Space, got {other:?}"),
+        }
+
+        // Esc returns to Browse; Enter navigates into the directory as before.
+        state.handle_key(key(KeyCode::Esc));
+        state.selected_index = dir_idx;
+        state.handle_key(key(KeyCode::Enter));
+        assert!(matches!(state.screen, Screen::Browse));
+        assert_eq!(
+            state.current_dir,
+            fs::canonicalize(&sub).unwrap_or_else(|_| sub.clone())
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,6 +1,9 @@
-# `.mlk` Binary Format Specification (Version 1)
+# `.mlk` Binary Format Specification (Version 1 & Version 2)
 
-This document defines the `.mlk` v1 encrypted file format used by Malaka (`malaka-core`, `malaka-cli`, and `malaka-desktop`).
+This document defines the `.mlk` encrypted file format used by Malaka (`malaka-core`, `malaka-cli`, and `malaka-desktop`).
+
+- **Sections 1–8** define **Version 1 (`.mlk` v1)**: single-file authenticated encryption.
+- **Section 9** defines **Version 2 (`.mlk` v2)**: extends v1 with directory encryption (streaming POSIX tar) and optional raw Deflate compression, while preserving full backward compatibility with v1.
 
 The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, and **MAY** in this document are to be interpreted as described in RFC 2119.
 
@@ -384,3 +387,94 @@ fn decode_mlk(input_file, passphrase_utf8: &[u8]):
     final_path = resolve_non_colliding_path(target_dir, basename)
     fsync_and_atomic_rename(output_tmp_file, final_path)
 ```
+
+---
+
+## 9. Version 2 (`.mlk` v2) Specification
+
+Version 2 extends the `.mlk` format to support folder encryption (via a streaming POSIX tar archive) and optional streaming compression (raw RFC 1951 Deflate), while reusing the v1 56-byte header structure, Argon2id key derivation, per-chunk 192-bit nonce schedule, and chunk framing.
+
+### 9.1 Overview & Backward Compatibility
+
+- **Backward compatibility:** A v2-capable decoder **MUST** accept and decode both `version = 0x01` (following Sections 1–8) and `version = 0x02` (following Section 9).
+- **Forward rejection by v1 decoders:** Strict v1-only decoders reject `version = 0x02` per Section 3.
+- **Header inspection:** Unauthenticated `inspect` **MUST** recognize both `version = 0x01` and `version = 0x02` and report all header parameters without requiring key material.
+- **Hidden payload type & compression mode:** Neither `payload_kind` nor `compression_id` is stored in the unencrypted header; both are encrypted inside Chunk 0 so passive observers cannot distinguish single files from folders or detect compression settings from the header alone.
+
+### 9.2 Unencrypted Header (Fixed 56 Bytes)
+
+The v2 unencrypted header uses the exact same 56-byte layout as v1 (Section 3), with a single field change:
+
+| Offset | Size (B) | Type | Field | Valid / Canonical v2 Values | Description |
+| --- | --- | --- | --- | --- | --- |
+| `4` | `1` | `u8` | `version` | `0x02` | Format version 2. |
+
+All other header fields (`magic = b"MLK\0"`, `auth_mode`, `kdf_id`, `cipher_id`, `argon2_m_kib`, `argon2_t_cost`, `argon2_p_cost`, `chunk_size`, `salt`, `nonce_prefix`), header validation bounds (Section 3.2), Argon2id key derivation (Section 4), and per-chunk 192-bit nonce schedule (Section 5) are identical to v1.
+
+**AAD Binding:** All 56 raw header bytes (including `version = 0x02`) **MUST** be supplied as AEAD AAD to `XChaCha20-Poly1305` for Chunk 0 and every payload chunk `1..N`. Modifying `version` between `0x01` and `0x02` invalidates Poly1305 authentication on Chunk 0.
+
+### 9.3 Chunk 0 — Encrypted v2 Metadata Block
+
+In `.mlk` v2, Chunk 0 (`i = 0`, `is_final = 0`, `AAD = header[0..56]`) encrypts the following plaintext layout:
+
+```text
+v2_metadata_plaintext := u8(payload_kind) || u8(compression_id) || u16_le(name_len) || root_name_utf8[0..name_len]
+```
+
+| Offset | Size (B) | Type | Field | Valid Values | Description |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `1` | `u8` | `payload_kind` | `0x01` (`SingleFile`), `0x02` (`DirectoryTar`) | Payload encoding type. Any other value (`0x00`, `0x03..=0xFF`) **MUST** be rejected. |
+| `1` | `1` | `u8` | `compression_id` | `0x00` (`None`), `0x01` (`Deflate`) | Payload compression algorithm. `0x01` is raw RFC 1951 DEFLATE (no zlib/gzip header or trailer, e.g., `flate2`/`miniz_oxide`). Any other value (`0x02..=0xFF`) **MUST** be rejected. |
+| `2` | `2` | `u16_le` | `name_len` | `1..=min(65535, chunk_size - 4)` | Byte length of `root_name_utf8`. |
+| `4` | `name_len` | `utf8` | `root_name_utf8` | Sanitized basename | Original file basename (for `SingleFile`) or root folder name (for `DirectoryTar`). |
+
+- **Encoder requirements:**
+  - `root_name_utf8` **MUST** be valid UTF-8 and **MUST** pass all Section 7 basename sanitization rules.
+  - `name_len = root_name_utf8.len()` (`1 <= name_len <= min(65535, chunk_size - 4)`).
+- **Decoder requirements:**
+  - Read `ct_len` (`u32_le`). Reject if `ct_len < 21` (`1 + 1 + 2 + 1 + 16`) or `ct_len > chunk_size + 16`.
+  - Decrypt and verify tag using `nonce(0, false)` and `AAD = header[0..56]`.
+  - Verify `pt.len() >= 5`, `payload_kind in {0x01, 0x02}`, `compression_id in {0x00, 0x01}`.
+  - Parse `name_len = u16_le(pt[2..4])`. Reject if `name_len == 0` or `pt.len() != 4 + name_len`.
+  - Decode `pt[4..]` as UTF-8 and enforce all Section 7 basename sanitization rules before creating any output file or temporary directory.
+
+### 9.4 Streaming Payload Semantics (Chunks 1..N)
+
+Wire chunk framing (`u32_le(ct_len) || ciphertext_and_tag`), `nonce(i, is_final)`, the 0-byte payload rule (`N = 1` empty final chunk when the encoded payload stream is 0 bytes), and EOF lookahead rules are identical to Section 6.2.
+
+The encrypted payload stream carried in Chunks `1..N` is formed in memory without writing intermediate plaintext archives to disk:
+
+| `payload_kind` | `compression_id` | Encoding Pipeline (Streaming) |
+| --- | --- | --- |
+| `0x01` (`SingleFile`) | `0x00` (`None`) | `file bytes -> chunk(chunk_size) -> XChaCha20-Poly1305` |
+| `0x01` (`SingleFile`) | `0x01` (`Deflate`) | `file bytes -> raw RFC 1951 Deflate -> chunk(chunk_size) -> XChaCha20-Poly1305` |
+| `0x02` (`DirectoryTar`) | `0x00` (`None`) | `directory tree -> POSIX tar stream -> chunk(chunk_size) -> XChaCha20-Poly1305` |
+| `0x02` (`DirectoryTar`) | `0x01` (`Deflate`) | `directory tree -> POSIX tar stream -> raw RFC 1951 Deflate -> chunk(chunk_size) -> XChaCha20-Poly1305` |
+
+- **Decoding pipeline:** Chunks `1..N` are decrypted and authenticated in order, optionally passed through a raw RFC 1951 Deflate decoder when `compression_id == 0x01`, and streamed directly to the output file (`SingleFile`) or safe tar extractor (`DirectoryTar`).
+- **`DirectoryTar` stream contents:** The decrypted (and decompressed if `compression_id == 0x01`) payload **MUST** be a standard POSIX tar stream containing only regular files and directories with relative paths (relative to `root_name_utf8`). Encoders **MUST NOT** emit absolute paths, `..` traversals, symlinks, hardlinks, FIFOs, sockets, or device nodes.
+
+### 9.5 Archive Safety & Resource Limits on Decode
+
+All tar and Deflate payload data **MUST** be treated as untrusted input until validated. A v2 decoder **MUST** enforce the following rules during streaming decode and abort immediately (deleting all temporary output) on any violation:
+
+1. **Path sanitization (Tar Slip defense):**
+   - Every archive entry path **MUST** be a non-empty relative path. Absolute paths (leading `/` or `\`), Windows drive or UNC prefixes, and parent-directory traversals (`..`) **MUST** be rejected.
+   - Every normal path component of every archive entry **MUST** individually pass all Section 7 basename sanitization rules (non-empty, no NUL or ASCII control characters `0x00..=0x1F`/`0x7F`, no `/` or `\`, not `.` or `..`, no Windows drive prefix, and no Windows reserved device names `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+2. **Entry type allowlist:**
+   - Only regular files and directories are permitted.
+   - Symlinks, hardlinks, character devices, block devices, FIFOs, sockets, and any other special tar entry types **MUST** be rejected.
+3. **Total extracted size limit (decompression bomb defense):**
+   - Decoders **MUST** enforce `MAX_EXTRACTED_SIZE = 1 GiB` (`1,073,741,824` bytes) on cumulative decompressed/extracted output across the entire stream (for both `SingleFile` and `DirectoryTar`), aborting as soon as the limit is exceeded.
+4. **Maximum entry count limit:**
+   - For `DirectoryTar`, decoders **MUST** enforce a maximum of `100,000` tar entries and abort if exceeded.
+5. **Full stream authentication before commit:**
+   - Decoders **MUST** verify every AEAD chunk through the final chunk (`is_final = 1`) and confirm clean completion of the Deflate stream (when `compression_id == 0x01`) and tar stream before committing output to its final destination.
+
+### 9.6 Output Collision Resolution & Atomic Commit
+
+- **`SingleFile` (`0x01`):** Uses the same exclusive `0600` sibling temporary file, non-colliding filename resolution (`alice.png` -> `alice (1).png`), and atomic commit semantics as v1.
+- **`DirectoryTar` (`0x02`):**
+  - **Sibling temporary directory:** Decoders **MUST** extract all tar entries into an exclusively created sibling temporary directory inside the target parent directory (with restrictive permissions, e.g. `0700` on Unix) protected by an RAII cleanup guard so any authentication, decompression, or validation failure removes the temporary tree completely.
+  - **Collision resolution:** Existing destination directories or files **MUST NOT** be overwritten or merged into. If `<root_name>` already exists in the target parent directory, the decoder **MUST** resolve a non-colliding directory name by appending sequential numeric suffixes: `folder` -> `folder (1)` -> `folder (2)`, etc.
+  - **Atomic commit:** Only after the entire stream is authenticated and extracted without error does the decoder atomically move/rename the sibling temporary directory to the final resolved path.

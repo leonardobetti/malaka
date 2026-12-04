@@ -34,6 +34,7 @@ pub(crate) struct MalakaApp {
     passphrase_input: Entity<PassphraseInput>,
     confirm_input: Entity<PassphraseInput>,
     select_button_focus: FocusHandle,
+    select_folder_button_focus: FocusHandle,
     submit_focus: FocusHandle,
     cancel_focus: FocusHandle,
     ok_focus: FocusHandle,
@@ -46,14 +47,15 @@ pub(crate) struct MalakaApp {
 impl MalakaApp {
     fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let passphrase_input =
-            cx.new(|cx| PassphraseInput::new("passphrase-primary", "Enter passphrase", 1, cx));
+            cx.new(|cx| PassphraseInput::new("passphrase-primary", "Enter passphrase", 2, cx));
         let confirm_input =
-            cx.new(|cx| PassphraseInput::new("passphrase-confirm", "Confirm passphrase", 2, cx));
+            cx.new(|cx| PassphraseInput::new("passphrase-confirm", "Confirm passphrase", 3, cx));
 
         let select_button_focus = cx.focus_handle().tab_stop(true).tab_index(0);
-        let submit_focus = cx.focus_handle().tab_stop(true).tab_index(3);
-        let cancel_focus = cx.focus_handle().tab_stop(true).tab_index(4);
-        let ok_focus = cx.focus_handle().tab_stop(true).tab_index(5);
+        let select_folder_button_focus = cx.focus_handle().tab_stop(true).tab_index(1);
+        let submit_focus = cx.focus_handle().tab_stop(true).tab_index(4);
+        let cancel_focus = cx.focus_handle().tab_stop(true).tab_index(5);
+        let ok_focus = cx.focus_handle().tab_stop(true).tab_index(6);
 
         window.focus(&select_button_focus, cx);
 
@@ -81,6 +83,7 @@ impl MalakaApp {
             passphrase_input,
             confirm_input,
             select_button_focus,
+            select_folder_button_focus,
             submit_focus,
             cancel_focus,
             ok_focus,
@@ -163,6 +166,50 @@ impl MalakaApp {
                 this.handle_file_selected(path, window, cx);
             });
         }));
+    }
+
+    pub(crate) fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if matches!(
+            self.state.phase,
+            FlowPhase::Processing { .. } | FlowPhase::CompletedModal { .. }
+        ) {
+            return;
+        }
+
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select a folder to encrypt".into()),
+        });
+
+        self.picker_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.handle_folder_selected(path, window, cx);
+            });
+        }));
+    }
+
+    pub(crate) fn handle_folder_selected(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if matches!(
+            self.state.phase,
+            FlowPhase::Processing { .. } | FlowPhase::CompletedModal { .. }
+        ) {
+            return;
+        }
+        self.state.set_mode(OperationMode::Encrypt);
+        self.handle_file_selected(path, window, cx);
     }
 
     pub(crate) fn handle_file_selected(
@@ -337,6 +384,7 @@ impl MalakaApp {
                 &self.state.phase,
                 self.state.inline_error.as_deref(),
                 &self.select_button_focus,
+                &self.select_folder_button_focus,
                 palette,
                 cx,
             )),
@@ -348,6 +396,7 @@ impl MalakaApp {
                     &self.state.phase,
                     self.state.inline_error.as_deref(),
                     &self.select_button_focus,
+                    &self.select_folder_button_focus,
                     palette,
                     cx,
                 ))
@@ -380,6 +429,7 @@ impl MalakaApp {
                         &self.state.phase,
                         None,
                         &self.select_button_focus,
+                        &self.select_folder_button_focus,
                         palette,
                         cx,
                     ))
@@ -415,6 +465,7 @@ impl Render for MalakaApp {
                 Some(render_completion_modal(
                     *mode,
                     output_path,
+                    self.state.last_input_kind(),
                     &self.ok_focus,
                     palette,
                     cx,

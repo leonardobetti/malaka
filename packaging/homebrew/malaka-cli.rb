@@ -1,7 +1,7 @@
 class MalakaCli < Formula
   desc "100% offline .mlk file encryption, decryption, and inspection"
   homepage "https://github.com/leonardobetti/malaka"
-  version "0.1.0-beta.1"
+  version "0.1.0-beta.2"
   license "AGPL-3.0-only"
 
   head do
@@ -52,7 +52,7 @@ class MalakaCli < Formula
     assert_predicate locked, :exist?
 
     inspect_out = shell_output("#{bin}/malaka-cli inspect #{locked}")
-    assert_match "Format Version: 1", inspect_out
+    assert_match "Format Version: 2", inspect_out
     assert_match "Key Type:", inspect_out
     assert_match "Passphrase", inspect_out
 

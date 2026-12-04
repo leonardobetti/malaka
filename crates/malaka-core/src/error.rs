@@ -126,6 +126,44 @@ pub enum MalakaError {
     #[error("invalid encrypted metadata block")]
     InvalidMetadata,
 
+    /// `.mlk` v2 payload kind byte is not supported.
+    #[error("unsupported payload kind {payload_kind:#04x}")]
+    UnsupportedPayloadKind {
+        /// Raw payload kind byte found in Chunk 0 metadata.
+        payload_kind: u8,
+    },
+
+    /// `.mlk` v2 compression identifier byte is not supported.
+    #[error("unsupported compression identifier {compression_id:#04x}")]
+    UnsupportedCompression {
+        /// Raw compression identifier byte found in Chunk 0 metadata.
+        compression_id: u8,
+    },
+
+    /// Input or archive entry is a symbolic link, which is not supported.
+    #[error("symbolic links are not supported")]
+    SymlinkNotSupported,
+
+    /// Directory or archive exceeds the maximum allowed entry count.
+    #[error("archive entry count {count} exceeds the {max} entry limit")]
+    TooManyEntries {
+        /// Observed entry count.
+        count: usize,
+        /// Maximum permitted entry count.
+        max: usize,
+    },
+
+    /// Compressed payload stream failed decompression.
+    #[error("decompression failed or stream is corrupted")]
+    DecompressionFailed,
+
+    /// Directory archive structure or entry failed validation.
+    #[error("invalid directory archive: {reason}")]
+    InvalidArchive {
+        /// Static description of why the archive was rejected.
+        reason: &'static str,
+    },
+
     /// Could not find an unused collision-free output path.
     #[error("failed to resolve a unique output filename")]
     OutputCollisionExhausted,

@@ -10,11 +10,29 @@ use std::path::{Path, PathBuf};
 
 use malaka_core::{
     AuthMode, HeaderInfo, MAX_FILE_SIZE, MalakaError, OperationStage, PassphraseStrength,
-    ProgressUpdate, evaluate_passphrase, inspect_file, resolve_lock_output_path,
+    ProgressUpdate, evaluate_passphrase, inspect_file, resolve_lock_output_path, scan_directory,
 };
 
-/// Mandatory reminder displayed in the completion modal.
+/// Mandatory reminder displayed in the completion modal for file operations.
 pub const ORIGINAL_UNTOUCHED_REMINDER: &str = "The original file was left untouched in its folder.";
+
+/// Mandatory reminder displayed in the completion modal when encrypting a folder.
+pub const ORIGINAL_FOLDER_UNTOUCHED_REMINDER: &str =
+    "The original folder was left untouched in its parent directory.";
+
+const FOLDER_DECRYPT_REJECTED_MSG: &str =
+    "Folders cannot be decrypted. Switch to Encrypt mode or select a .mlk file.";
+
+/// Whether an input or output target is a single file or a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum TargetKind {
+    /// Single regular file.
+    #[default]
+    File,
+    /// Directory (folder).
+    Directory,
+}
 
 /// Active operation mode selected in the desktop UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,6 +135,13 @@ pub enum SelectedFileKind {
         /// Collision-safe predicted `.mlk` output path.
         predicted_output: PathBuf,
     },
+    /// Validated directory ready for streaming archive + encryption into a `.mlk` v2 container.
+    DirectoryForEncrypt {
+        /// Number of regular files discovered recursively inside the directory.
+        file_count: usize,
+        /// Collision-safe predicted `.mlk` output path in the parent directory.
+        predicted_output: PathBuf,
+    },
     /// Validated `.mlk` container with inspected header and detected Key Type badge.
     MlkForDecrypt {
         /// Parsed 56-byte `.mlk` v1 header metadata.
@@ -131,18 +156,26 @@ pub enum SelectedFileKind {
     },
 }
 
-/// Metadata for a validated single file selected or dropped into the window.
+/// Metadata for a validated file or folder selected or dropped into the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SelectedFileInfo {
-    /// Original input file path.
+    /// Original input file or folder path.
     pub path: PathBuf,
-    /// Display filename (basename).
+    /// Display filename or folder name (basename).
     pub file_name: String,
-    /// File size in bytes.
+    /// File size or total recursive folder payload size in bytes.
     pub size_bytes: u64,
     /// Mode-specific inspection result.
     pub kind: SelectedFileKind,
+}
+
+impl SelectedFileInfo {
+    /// Returns `true` when the selected input is a validated directory for encryption.
+    #[must_use]
+    pub const fn is_directory(&self) -> bool {
+        matches!(self.kind, SelectedFileKind::DirectoryForEncrypt { .. })
+    }
 }
 
 /// Snapshot of passphrase strength for the 4-segment meter (contains no secret characters).
@@ -277,6 +310,8 @@ pub struct AppState {
     pub has_passphrase: bool,
     /// Whether confirm passphrase currently has at least one byte.
     pub has_confirm_passphrase: bool,
+    /// Whether the most recently started operation targeted a file or directory.
+    last_input_kind: TargetKind,
 }
 
 impl AppState {
@@ -291,6 +326,30 @@ impl AppState {
             passphrases_match: true,
             has_passphrase: false,
             has_confirm_passphrase: false,
+            last_input_kind: TargetKind::File,
+        }
+    }
+
+    /// Returns whether the most recently started operation targeted a file or directory.
+    #[must_use]
+    pub const fn last_input_kind(&self) -> TargetKind {
+        self.last_input_kind
+    }
+
+    /// Returns `true` when the most recently started operation targeted a directory.
+    #[must_use]
+    pub const fn last_input_is_directory(&self) -> bool {
+        matches!(self.last_input_kind, TargetKind::Directory)
+    }
+
+    /// Action verb displayed on the primary submit button for the current mode and selection.
+    #[must_use]
+    pub const fn action_label(&self) -> &'static str {
+        match (&self.mode, &self.phase) {
+            (OperationMode::Encrypt, FlowPhase::Ready(file)) if file.is_directory() => {
+                "Lock Folder"
+            }
+            _ => self.mode.action_label(),
         }
     }
 
@@ -310,7 +369,8 @@ impl AppState {
 
         if let FlowPhase::Ready(file) = &self.phase {
             let path = file.path.clone();
-            self.apply_mode_to_selected_file(&path);
+            let prev_size = file.size_bytes;
+            self.apply_mode_to_selected_file(&path, prev_size);
         }
     }
 
@@ -336,8 +396,12 @@ impl AppState {
         };
 
         if meta.is_dir() {
-            self.phase = FlowPhase::Idle;
-            self.inline_error = Some(MalakaError::DirectoryNotSupported.to_string());
+            if self.mode == OperationMode::Decrypt {
+                self.phase = FlowPhase::Idle;
+                self.inline_error = Some(FOLDER_DECRYPT_REJECTED_MSG.to_owned());
+                return;
+            }
+            self.select_directory_for_encrypt(path);
             return;
         }
         if !meta.is_file() {
@@ -346,7 +410,10 @@ impl AppState {
             return;
         }
 
-        let size_bytes = meta.len();
+        self.select_regular_file(path, meta.len());
+    }
+
+    fn select_regular_file(&mut self, path: &Path, size_bytes: u64) {
         let file_name = display_file_name(path);
 
         match inspect_file(path) {
@@ -423,12 +490,55 @@ impl AppState {
         }
     }
 
-    fn apply_mode_to_selected_file(&mut self, path: &Path) {
+    fn select_directory_for_encrypt(&mut self, path: &Path) {
+        let scan = match scan_directory(path) {
+            Ok(scan) => scan,
+            Err(err) => {
+                self.phase = FlowPhase::Idle;
+                self.inline_error = Some(err.to_string());
+                return;
+            }
+        };
+
+        match resolve_lock_output_path(path) {
+            Ok(predicted_output) => {
+                self.mode = OperationMode::Encrypt;
+                self.inline_error = None;
+                self.phase = FlowPhase::Ready(SelectedFileInfo {
+                    path: path.to_path_buf(),
+                    file_name: scan.dir_name,
+                    size_bytes: scan.total_bytes,
+                    kind: SelectedFileKind::DirectoryForEncrypt {
+                        file_count: scan.file_count,
+                        predicted_output,
+                    },
+                });
+            }
+            Err(err) => {
+                self.mode = OperationMode::Encrypt;
+                self.phase = FlowPhase::Idle;
+                self.inline_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn apply_mode_to_selected_file(&mut self, path: &Path, prev_size: u64) {
         let meta = match fs::metadata(path) {
             Ok(meta) if meta.is_file() => meta,
             Ok(meta) if meta.is_dir() => {
-                self.phase = FlowPhase::Idle;
-                self.inline_error = Some(MalakaError::DirectoryNotSupported.to_string());
+                match self.mode {
+                    OperationMode::Encrypt => self.select_directory_for_encrypt(path),
+                    OperationMode::Decrypt => {
+                        self.phase = FlowPhase::Ready(SelectedFileInfo {
+                            path: path.to_path_buf(),
+                            file_name: display_file_name(path),
+                            size_bytes: prev_size,
+                            kind: SelectedFileKind::InvalidForDecrypt {
+                                reason: FOLDER_DECRYPT_REJECTED_MSG.to_owned(),
+                            },
+                        });
+                    }
+                }
                 return;
             }
             Ok(_) => {
@@ -518,6 +628,7 @@ impl AppState {
         self.passphrases_match = true;
         self.has_passphrase = false;
         self.has_confirm_passphrase = false;
+        self.last_input_kind = TargetKind::File;
     }
 
     /// Dismisses the mandatory completion modal (`OK` / `Enter`) and returns to [`FlowPhase::Idle`].
@@ -537,9 +648,11 @@ impl AppState {
             return false;
         }
         match (self.mode, &file.kind) {
-            (OperationMode::Encrypt, SelectedFileKind::PlainForEncrypt { .. }) => {
-                self.has_confirm_passphrase && self.passphrases_match
-            }
+            (
+                OperationMode::Encrypt,
+                SelectedFileKind::PlainForEncrypt { .. }
+                | SelectedFileKind::DirectoryForEncrypt { .. },
+            ) => self.has_confirm_passphrase && self.passphrases_match,
             (OperationMode::Decrypt, SelectedFileKind::MlkForDecrypt { key_type, .. }) => {
                 key_type.is_supported_in_v1()
             }
@@ -565,13 +678,23 @@ impl AppState {
 
         match self.mode {
             OperationMode::Encrypt => {
-                if !matches!(file.kind, SelectedFileKind::PlainForEncrypt { .. }) {
+                if !matches!(
+                    file.kind,
+                    SelectedFileKind::PlainForEncrypt { .. }
+                        | SelectedFileKind::DirectoryForEncrypt { .. }
+                ) {
                     self.inline_error =
-                        Some("Selected file is not ready for encryption.".to_owned());
+                        Some("Selected item is not ready for encryption.".to_owned());
                     return None;
                 }
                 if passphrase.is_empty() {
-                    self.inline_error = Some("Enter a passphrase to encrypt this file.".to_owned());
+                    let target = if file.is_directory() {
+                        "folder"
+                    } else {
+                        "file"
+                    };
+                    self.inline_error =
+                        Some(format!("Enter a passphrase to encrypt this {target}."));
                     return None;
                 }
                 if passphrase != confirm {
@@ -596,9 +719,10 @@ impl AppState {
                     self.inline_error = Some(reason.clone());
                     return None;
                 }
-                SelectedFileKind::PlainForEncrypt { .. } => {
+                SelectedFileKind::PlainForEncrypt { .. }
+                | SelectedFileKind::DirectoryForEncrypt { .. } => {
                     self.inline_error =
-                        Some("Selected file is not a valid .mlk container.".to_owned());
+                        Some("Selected item is not a valid .mlk container.".to_owned());
                     return None;
                 }
             },
@@ -607,6 +731,11 @@ impl AppState {
         let file_clone = file.clone();
         let input_path = file_clone.path.clone();
         let total_bytes = file_clone.size_bytes;
+        self.last_input_kind = if file_clone.is_directory() {
+            TargetKind::Directory
+        } else {
+            TargetKind::File
+        };
         self.inline_error = None;
         self.phase = FlowPhase::Processing {
             file: file_clone,
@@ -881,19 +1010,74 @@ mod tests {
     #[test]
     fn rejects_directories_and_oversized_files_inline() {
         let dir = test_dir("validation");
-        let mut state = AppState::new();
+        let sub = dir.join("photos");
+        fs::create_dir_all(&sub).expect("create subfolder");
+        let _ = write_sample_file(&sub, "a.txt", b"hello");
+        let _ = write_sample_file(&sub, "b.txt", b"world!!");
 
-        state.select_file(&dir);
+        // Directories ARE accepted in Encrypt mode.
+        let mut state = AppState::new();
+        state.select_file(&sub);
+        assert_eq!(state.mode, OperationMode::Encrypt);
+        assert!(state.inline_error.is_none());
+        assert_eq!(state.action_label(), "Lock Folder");
+        match &state.phase {
+            FlowPhase::Ready(file) => {
+                assert!(file.is_directory());
+                assert_eq!(file.file_name, "photos");
+                assert_eq!(file.size_bytes, 12);
+                assert_eq!(
+                    file.kind,
+                    SelectedFileKind::DirectoryForEncrypt {
+                        file_count: 2,
+                        predicted_output: dir.join("photos.mlk"),
+                    }
+                );
+            }
+            other => panic!("expected Ready DirectoryForEncrypt, got {other:?}"),
+        }
+
+        // Switching to Decrypt while holding a directory marks it InvalidForDecrypt.
+        state.set_mode(OperationMode::Decrypt);
+        assert!(matches!(
+            &state.phase,
+            FlowPhase::Ready(SelectedFileInfo {
+                kind: SelectedFileKind::InvalidForDecrypt { reason },
+                ..
+            }) if reason.contains("Folders cannot be decrypted")
+        ));
+        state.sync_passphrase_feedback("some-passphrase", "");
+        assert!(
+            !state.can_submit(),
+            "directory in Decrypt mode must not be submittable"
+        );
+
+        // Switching back to Encrypt restores DirectoryForEncrypt.
+        state.set_mode(OperationMode::Encrypt);
+        assert!(matches!(
+            &state.phase,
+            FlowPhase::Ready(SelectedFileInfo {
+                kind: SelectedFileKind::DirectoryForEncrypt { file_count: 2, .. },
+                ..
+            })
+        ));
+
+        // Selecting a directory directly in Decrypt mode rejects inline.
+        state.reset_to_idle();
+        state.set_mode(OperationMode::Decrypt);
+        state.select_file(&sub);
         assert_eq!(state.phase, FlowPhase::Idle);
         assert!(
             state
                 .inline_error
                 .as_deref()
-                .is_some_and(|msg| msg.contains("directories are not supported")),
-            "expected directory error, got {:?}",
+                .is_some_and(|msg| msg.contains("Folders cannot be decrypted")),
+            "expected directory decrypt error, got {:?}",
             state.inline_error
         );
 
+        // Oversized single files are still rejected inline.
+        state.set_mode(OperationMode::Encrypt);
         let big = dir.join("too_big.bin");
         let big_file = File::create(&big).expect("create sparse file");
         big_file

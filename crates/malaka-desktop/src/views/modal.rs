@@ -5,17 +5,29 @@ use std::path::Path;
 use gpui::{Context, Div, FocusHandle, FontWeight, MouseButton, Stateful, div, prelude::*, px};
 
 use crate::app::MalakaApp;
-use crate::state::{ORIGINAL_UNTOUCHED_REMINDER, OperationMode};
+use crate::state::{
+    ORIGINAL_FOLDER_UNTOUCHED_REMINDER, ORIGINAL_UNTOUCHED_REMINDER, OperationMode, TargetKind,
+};
 use crate::theme::{self, ThemePalette};
 
 /// Renders the full-window completion modal requiring explicit **OK** or `Enter` dismissal.
 pub(crate) fn render_completion_modal(
     mode: OperationMode,
     output_path: &Path,
+    input_kind: TargetKind,
     ok_focus: &FocusHandle,
     palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Stateful<Div> {
+    let output_kind = if output_path.is_dir() {
+        TargetKind::Directory
+    } else {
+        TargetKind::File
+    };
+    let display_kind = match mode {
+        OperationMode::Encrypt => input_kind,
+        OperationMode::Decrypt => output_kind,
+    };
     div()
         .id("completion-modal-backdrop")
         .absolute()
@@ -42,17 +54,27 @@ pub(crate) fn render_completion_modal(
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(render_modal_header(mode, palette))
-                .child(render_output_path_box(output_path, palette))
-                .child(render_untouched_notice(palette))
+                .child(render_modal_header(mode, display_kind, palette))
+                .child(render_output_path_box(output_path, output_kind, palette))
+                .child(render_untouched_notice(mode, input_kind, palette))
                 .child(render_ok_button(ok_focus, palette, cx)),
         )
 }
 
-fn render_modal_header(mode: OperationMode, palette: &'static ThemePalette) -> Div {
-    let (badge, headline) = match mode {
-        OperationMode::Encrypt => ("Encrypted", "File locked successfully"),
-        OperationMode::Decrypt => ("Decrypted", "File unlocked successfully"),
+fn render_modal_header(
+    mode: OperationMode,
+    target_kind: TargetKind,
+    palette: &'static ThemePalette,
+) -> Div {
+    let (badge, headline) = match (mode, target_kind) {
+        (OperationMode::Encrypt, TargetKind::Directory) => {
+            ("Encrypted", "Folder locked successfully")
+        }
+        (OperationMode::Encrypt, TargetKind::File) => ("Encrypted", "File locked successfully"),
+        (OperationMode::Decrypt, TargetKind::Directory) => {
+            ("Decrypted", "Folder unlocked successfully")
+        }
+        (OperationMode::Decrypt, TargetKind::File) => ("Decrypted", "File unlocked successfully"),
     };
     div()
         .flex()
@@ -80,17 +102,20 @@ fn render_modal_header(mode: OperationMode, palette: &'static ThemePalette) -> D
         )
 }
 
-fn render_output_path_box(output_path: &Path, palette: &'static ThemePalette) -> Div {
+fn render_output_path_box(
+    output_path: &Path,
+    output_kind: TargetKind,
+    palette: &'static ThemePalette,
+) -> Div {
+    let label = match output_kind {
+        TargetKind::Directory => "Output folder",
+        TargetKind::File => "Output file",
+    };
     div()
         .flex()
         .flex_col()
         .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child("Output file"),
-        )
+        .child(div().text_xs().text_color(palette.text_muted).child(label))
         .child(
             div()
                 .p_3()
@@ -104,7 +129,15 @@ fn render_output_path_box(output_path: &Path, palette: &'static ThemePalette) ->
         )
 }
 
-fn render_untouched_notice(palette: &'static ThemePalette) -> Div {
+fn render_untouched_notice(
+    mode: OperationMode,
+    input_kind: TargetKind,
+    palette: &'static ThemePalette,
+) -> Div {
+    let reminder = match (mode, input_kind) {
+        (OperationMode::Encrypt, TargetKind::Directory) => ORIGINAL_FOLDER_UNTOUCHED_REMINDER,
+        _ => ORIGINAL_UNTOUCHED_REMINDER,
+    };
     div()
         .p_3()
         .rounded(theme::RADIUS_MAX)
@@ -114,7 +147,7 @@ fn render_untouched_notice(palette: &'static ThemePalette) -> Div {
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text_secondary)
-        .child(ORIGINAL_UNTOUCHED_REMINDER)
+        .child(reminder)
 }
 
 fn render_ok_button(

@@ -7,19 +7,21 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leonardobetti/malaka"
 
 [workspace.dependencies]
-malaka-core = { path = "crates/malaka-core", version = "0.1.0-beta.1" }
+malaka-core = { path = "crates/malaka-core", version = "0.1.0-beta.2" }
 thiserror = "2"
 anyhow = "1"
 zeroize = { version = "1.8", features = ["derive"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
 zxcvbn = "3"
 clap = { version = "4", features = ["derive"] }

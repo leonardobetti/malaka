@@ -24,7 +24,10 @@ pub(crate) fn render_passphrase_section(
     let mut container = div().flex().flex_col().gap_4();
 
     match (state.mode, &file.kind) {
-        (OperationMode::Encrypt, SelectedFileKind::PlainForEncrypt { .. }) => {
+        (
+            OperationMode::Encrypt,
+            SelectedFileKind::PlainForEncrypt { .. } | SelectedFileKind::DirectoryForEncrypt { .. },
+        ) => {
             container = container
                 .child(
                     div()
@@ -270,7 +273,7 @@ fn render_submit_row(
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
     let enabled = state.can_submit();
-    let label = state.mode.action_label();
+    let label = state.action_label();
 
     let mut button = div()
         .id("primary-submit-btn")

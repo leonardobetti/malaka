@@ -1,4 +1,4 @@
-//! `.mlk` v1 binary header encoding, decoding, and inspection.
+//! `.mlk` v1/v2 binary header encoding, decoding, and inspection.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -12,6 +12,9 @@ pub const MAGIC: [u8; 4] = *b"MLK\0";
 
 /// `.mlk` binary format version 1.
 pub const FORMAT_VERSION_1: u8 = 1;
+
+/// `.mlk` binary format version 2 (supports directory archives and optional compression).
+pub const FORMAT_VERSION_2: u8 = 2;
 
 /// Exact byte length of an `.mlk` v1 unencrypted header.
 pub const HEADER_SIZE: usize = 56;
@@ -191,6 +194,106 @@ impl fmt::Display for CipherId {
     }
 }
 
+/// Payload kind encoded in byte 0 of `.mlk` v2 Chunk 0 metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PayloadKind {
+    /// Single file payload (`0x01`).
+    SingleFile = 1,
+    /// Directory archived as a POSIX tar stream (`0x02`).
+    DirectoryTar = 2,
+}
+
+impl PayloadKind {
+    /// Returns the wire byte representation for this payload kind.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::SingleFile => 1,
+            Self::DirectoryTar => 2,
+        }
+    }
+}
+
+impl From<PayloadKind> for u8 {
+    fn from(kind: PayloadKind) -> Self {
+        kind.as_u8()
+    }
+}
+
+impl TryFrom<u8> for PayloadKind {
+    type Error = MalakaError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::SingleFile),
+            2 => Ok(Self::DirectoryTar),
+            other => Err(MalakaError::UnsupportedPayloadKind {
+                payload_kind: other,
+            }),
+        }
+    }
+}
+
+impl fmt::Display for PayloadKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SingleFile => f.write_str("SingleFile"),
+            Self::DirectoryTar => f.write_str("DirectoryTar"),
+        }
+    }
+}
+
+/// Compression algorithm identifier encoded in byte 1 of `.mlk` v2 Chunk 0 metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CompressionId {
+    /// Uncompressed payload (`0x00`).
+    None = 0,
+    /// Raw DEFLATE compressed payload (`0x01`).
+    Deflate = 1,
+}
+
+impl CompressionId {
+    /// Returns the wire byte representation for this compression identifier.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Deflate => 1,
+        }
+    }
+}
+
+impl From<CompressionId> for u8 {
+    fn from(id: CompressionId) -> Self {
+        id.as_u8()
+    }
+}
+
+impl TryFrom<u8> for CompressionId {
+    type Error = MalakaError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Deflate),
+            other => Err(MalakaError::UnsupportedCompression {
+                compression_id: other,
+            }),
+        }
+    }
+}
+
+impl fmt::Display for CompressionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Deflate => f.write_str("Deflate"),
+        }
+    }
+}
+
 /// Parsed 56-byte `.mlk` v1 file header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -226,6 +329,26 @@ impl HeaderInfo {
     ) -> Self {
         Self {
             version: FORMAT_VERSION_1,
+            auth_mode: AuthMode::Passphrase,
+            kdf_id: KdfId::Argon2id,
+            cipher_id: CipherId::XChaCha20Poly1305,
+            argon2_m_kib: DEFAULT_ARGON2_M_KIB,
+            argon2_t_cost: DEFAULT_ARGON2_T_COST,
+            argon2_p_cost: DEFAULT_ARGON2_P_COST,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            salt,
+            nonce_prefix,
+        }
+    }
+
+    /// Creates a new v2 header with default Argon2id and chunk-size parameters.
+    #[must_use]
+    pub const fn new_v2_passphrase(
+        salt: [u8; SALT_LEN],
+        nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    ) -> Self {
+        Self {
+            version: FORMAT_VERSION_2,
             auth_mode: AuthMode::Passphrase,
             kdf_id: KdfId::Argon2id,
             cipher_id: CipherId::XChaCha20Poly1305,
@@ -306,7 +429,7 @@ impl HeaderInfo {
             });
         }
         let version = bytes[4];
-        if version != FORMAT_VERSION_1 {
+        if version != FORMAT_VERSION_1 && version != FORMAT_VERSION_2 {
             return Err(MalakaError::UnsupportedVersion { version });
         }
         let auth_mode = AuthMode::try_from(bytes[5])?;
@@ -543,6 +666,70 @@ mod tests {
             AuthMode::Fido2.to_string(),
             "FIDO2-HMAC",
             "AuthMode::Fido2 Display must match SPEC.md"
+        );
+    }
+
+    #[test]
+    fn v2_header_and_metadata_enums_round_trip() {
+        let header = HeaderInfo::new_v2_passphrase([0x33; SALT_LEN], [0x44; NONCE_PREFIX_LEN]);
+        let bytes = header.to_bytes();
+        assert_eq!(
+            bytes[4], FORMAT_VERSION_2,
+            "v2 header version byte must be 2"
+        );
+        let parsed = HeaderInfo::from_bytes(&bytes).expect("v2 header should parse");
+        assert_eq!(parsed, header, "parsed v2 header must equal original");
+
+        assert_eq!(
+            PayloadKind::try_from(1).expect("single file"),
+            PayloadKind::SingleFile
+        );
+        assert_eq!(
+            PayloadKind::try_from(2).expect("dir tar"),
+            PayloadKind::DirectoryTar
+        );
+        assert!(
+            matches!(
+                PayloadKind::try_from(99),
+                Err(MalakaError::UnsupportedPayloadKind { payload_kind: 99 })
+            ),
+            "unknown payload kind must fail"
+        );
+        assert_eq!(
+            u8::from(PayloadKind::DirectoryTar),
+            2,
+            "PayloadKind u8 conversion mismatch"
+        );
+        assert_eq!(
+            PayloadKind::SingleFile.to_string(),
+            "SingleFile",
+            "PayloadKind display mismatch"
+        );
+
+        assert_eq!(
+            CompressionId::try_from(0).expect("none"),
+            CompressionId::None
+        );
+        assert_eq!(
+            CompressionId::try_from(1).expect("deflate"),
+            CompressionId::Deflate
+        );
+        assert!(
+            matches!(
+                CompressionId::try_from(7),
+                Err(MalakaError::UnsupportedCompression { compression_id: 7 })
+            ),
+            "unknown compression id must fail"
+        );
+        assert_eq!(
+            u8::from(CompressionId::Deflate),
+            1,
+            "CompressionId u8 conversion mismatch"
+        );
+        assert_eq!(
+            CompressionId::Deflate.to_string(),
+            "Deflate",
+            "CompressionId display mismatch"
         );
     }
 }

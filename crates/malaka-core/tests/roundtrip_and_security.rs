@@ -9,9 +9,9 @@ use malaka_core::format::{
     DEFAULT_CHUNK_SIZE, HEADER_SIZE, KdfId, MAGIC,
 };
 use malaka_core::{
-    MAX_FILE_SIZE, MalakaError, OperationStage, Passphrase, decrypt_file,
-    decrypt_file_with_progress, encrypt_file, encrypt_file_with_progress, evaluate_passphrase,
-    inspect_file,
+    CompressionPolicy, EncryptOptions, FORMAT_VERSION_2, MAX_FILE_SIZE, MalakaError,
+    OperationStage, Passphrase, decrypt_file, decrypt_file_with_progress, encrypt_file,
+    encrypt_file_with_progress, encrypt_path_with_options, evaluate_passphrase, inspect_file,
 };
 use proptest::prelude::*;
 
@@ -322,6 +322,60 @@ fn golden_vector_decrypts_identically() {
         fs::read(&unlocked).expect("read decrypted golden vector"),
         b"Malaka v1 golden test vector: offline XChaCha20-Poly1305 + Argon2id.\n",
         "golden vector plaintext mismatch"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn production_v2_folder_and_compressed_file_roundtrip() {
+    let dir = fresh_temp_dir("prod_v2_roundtrip");
+    let pass = Passphrase::new("malaka-v2-production-passphrase");
+    let cancel = AtomicBool::new(false);
+
+    // 1. v2 directory round-trip via public API.
+    let folder = dir.join("vault-folder");
+    fs::create_dir_all(folder.join("nested/empty")).expect("mkdirs");
+    let text = "Malaka v2 streaming tar + deflate + XChaCha20-Poly1305.\n".repeat(1_000);
+    fs::write(folder.join("notes.txt"), text.as_bytes()).expect("write notes.txt");
+    fs::write(folder.join("nested/.secret"), b"hidden").expect("write dotfile");
+
+    let mlk = encrypt_path_with_options(
+        &folder,
+        &pass,
+        EncryptOptions::new(CompressionPolicy::Auto),
+        &cancel,
+        |_| {},
+    )
+    .expect("v2 folder encrypt should succeed");
+    assert_eq!(
+        mlk,
+        dir.join("vault-folder.mlk"),
+        "folder mlk path mismatch"
+    );
+
+    let info = inspect_file(&mlk).expect("inspect v2 mlk");
+    assert_eq!(info.version, FORMAT_VERSION_2, "expected format version 2");
+
+    let unlocked = decrypt_file(&mlk, &pass).expect("v2 folder decrypt should succeed");
+    assert_eq!(
+        unlocked,
+        dir.join("vault-folder (1)"),
+        "colliding folder decrypt must auto-suffix"
+    );
+    assert!(
+        unlocked.join("nested/empty").is_dir(),
+        "empty subdir must be restored"
+    );
+    assert_eq!(
+        fs::read(unlocked.join("notes.txt")).expect("read notes"),
+        text.as_bytes(),
+        "restored notes.txt mismatch"
+    );
+    assert_eq!(
+        fs::read(unlocked.join("nested/.secret")).expect("read dotfile"),
+        b"hidden",
+        "restored dotfile mismatch"
     );
 
     let _ = fs::remove_dir_all(&dir);

@@ -59,7 +59,7 @@ fn assert_inspect_outputs(mlk_path: &Path) {
     let inspect_stdout = String::from_utf8_lossy(&inspect_out.stdout);
     assert!(inspect_out.status.success(), "inspect should succeed");
     assert!(
-        inspect_stdout.contains("Format Version: 1"),
+        inspect_stdout.contains("Format Version: 2"),
         "missing version: {inspect_stdout}"
     );
     assert!(
@@ -89,7 +89,7 @@ fn assert_inspect_outputs(mlk_path: &Path) {
         "inspect --json should succeed"
     );
     assert!(
-        json_stdout.contains("\"format_version\": 1"),
+        json_stdout.contains("\"format_version\": 2"),
         "missing JSON version: {json_stdout}"
     );
     assert!(
@@ -264,7 +264,7 @@ fn inspect_and_unlock_handle_release2_key_types_cleanly() {
 }
 
 #[test]
-fn rejects_missing_directory_oversized_and_non_tty_tui() {
+fn rejects_missing_oversized_and_non_tty_tui() {
     let dir = test_dir("errors");
 
     // Missing file.
@@ -280,16 +280,6 @@ fn rejects_missing_directory_oversized_and_non_tty_tui() {
     assert!(
         !missing_out.status.success(),
         "missing file must fail with non-zero status"
-    );
-
-    // Directory input.
-    let dir_out = run_with_stdin(
-        &["lock", dir.to_str().expect("utf8"), "--passphrase-stdin"],
-        Some("pass\n"),
-    );
-    assert!(
-        !dir_out.status.success(),
-        "directory input must fail with non-zero status"
     );
 
     // Oversized > 1 GiB sparse file.
@@ -313,5 +303,157 @@ fn rejects_missing_directory_oversized_and_non_tty_tui() {
     );
 
     assert_no_temp_files(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn end_to_end_lock_inspect_unlock_directory_default_auto_compression() {
+    let dir = test_dir("dir_auto");
+    let folder = dir.join("project_docs");
+    let nested = folder.join("sub").join("deep");
+    fs::create_dir_all(&nested).expect("create nested folder");
+
+    let text_payload = "Malaka folder encryption test line.\n".repeat(1024);
+    let bin_payload: Vec<u8> = (0..4096_usize)
+        .map(|i| u8::try_from((i * 17 + 3) % 256).expect("mod 256 fits in u8"))
+        .collect();
+    fs::write(folder.join("readme.txt"), text_payload.as_bytes()).expect("write readme.txt");
+    fs::write(nested.join("data.bin"), &bin_payload).expect("write data.bin");
+
+    let passphrase = "folder-correct-horse-battery-42!\n";
+
+    // 1. Lock folder with default auto compression -> creates project_docs.mlk.
+    let lock_out = run_with_stdin(
+        &[
+            "lock",
+            folder.to_str().expect("utf8 path"),
+            "--passphrase-stdin",
+        ],
+        Some(passphrase),
+    );
+    let lock_stdout = String::from_utf8_lossy(&lock_out.stdout);
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(
+        lock_out.status.success(),
+        "folder lock failed: stdout={lock_stdout}\nstderr={lock_stderr}"
+    );
+    assert!(
+        lock_stdout.contains("Original folder left untouched"),
+        "stdout should note original folder is untouched: {lock_stdout}"
+    );
+
+    let mlk_path = dir.join("project_docs.mlk");
+    assert!(mlk_path.exists(), "project_docs.mlk should be created");
+    assert!(folder.is_dir(), "original folder must remain untouched");
+    assert_no_temp_files(&dir);
+
+    // 2. Inspect project_docs.mlk (human & JSON) without passphrase.
+    assert_inspect_outputs(&mlk_path);
+
+    // 3. Unlock project_docs.mlk -> restores collision-safe `project_docs (1)` tree.
+    let unlock_out = run_with_stdin(
+        &[
+            "unlock",
+            mlk_path.to_str().expect("utf8 path"),
+            "--passphrase-stdin",
+        ],
+        Some(passphrase),
+    );
+    let unlock_stdout = String::from_utf8_lossy(&unlock_out.stdout);
+    let unlock_stderr = String::from_utf8_lossy(&unlock_out.stderr);
+    assert!(
+        unlock_out.status.success(),
+        "folder unlock failed: stdout={unlock_stdout}\nstderr={unlock_stderr}"
+    );
+    assert!(
+        unlock_stdout.contains("Unlocked folder:"),
+        "stdout should indicate a folder was unlocked: {unlock_stdout}"
+    );
+    assert!(
+        unlock_stdout.contains("untouched"),
+        "stdout should remind that original .mlk file remains untouched: {unlock_stdout}"
+    );
+
+    let restored_dir = dir.join("project_docs (1)");
+    assert!(
+        restored_dir.is_dir(),
+        "collision-safe restored directory should exist"
+    );
+    assert_eq!(
+        fs::read(restored_dir.join("readme.txt")).expect("read restored readme.txt"),
+        text_payload.as_bytes()
+    );
+    assert_eq!(
+        fs::read(restored_dir.join("sub").join("deep").join("data.bin"))
+            .expect("read restored data.bin"),
+        bin_payload
+    );
+    assert!(mlk_path.exists(), ".mlk container must remain untouched");
+    assert_no_temp_files(&dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn end_to_end_lock_unlock_directory_with_compression_none() {
+    let dir = test_dir("dir_none");
+    let folder = dir.join("raw_bundle");
+    fs::create_dir_all(folder.join("nested")).expect("create raw_bundle");
+
+    let file_a = b"alpha uncompressed payload".to_vec();
+    let file_b = b"beta nested payload".to_vec();
+    fs::write(folder.join("a.txt"), &file_a).expect("write a.txt");
+    fs::write(folder.join("nested").join("b.txt"), &file_b).expect("write b.txt");
+
+    let passphrase = "none-compression-passphrase-99!\n";
+
+    let lock_out = run_with_stdin(
+        &[
+            "lock",
+            folder.to_str().expect("utf8 path"),
+            "--compression",
+            "none",
+            "--passphrase-stdin",
+        ],
+        Some(passphrase),
+    );
+    let lock_stdout = String::from_utf8_lossy(&lock_out.stdout);
+    let lock_stderr = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(
+        lock_out.status.success(),
+        "folder lock --compression none failed: stdout={lock_stdout}\nstderr={lock_stderr}"
+    );
+
+    let mlk_path = dir.join("raw_bundle.mlk");
+    assert!(mlk_path.exists(), "raw_bundle.mlk should be created");
+
+    // Remove original folder so unlock restores directly to `raw_bundle`.
+    fs::remove_dir_all(&folder).expect("remove original folder");
+
+    let unlock_out = run_with_stdin(
+        &[
+            "unlock",
+            mlk_path.to_str().expect("utf8 path"),
+            "--passphrase-stdin",
+        ],
+        Some(passphrase),
+    );
+    assert!(
+        unlock_out.status.success(),
+        "folder unlock failed: {}",
+        String::from_utf8_lossy(&unlock_out.stderr)
+    );
+
+    assert!(folder.is_dir(), "restored raw_bundle folder should exist");
+    assert_eq!(
+        fs::read(folder.join("a.txt")).expect("read restored a.txt"),
+        file_a
+    );
+    assert_eq!(
+        fs::read(folder.join("nested").join("b.txt")).expect("read restored b.txt"),
+        file_b
+    );
+    assert_no_temp_files(&dir);
+
     let _ = fs::remove_dir_all(&dir);
 }

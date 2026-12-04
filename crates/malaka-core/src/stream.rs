@@ -7,17 +7,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chacha20poly1305::aead::AeadInPlace;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
+use crate::archive::{
+    EncryptOptions, MAX_EXTRACTED_SIZE, extract_directory_archive, pack_directory_tar,
+    resolve_compression, scan_directory_with_cancel, unwrap_malaka_io_error, wrap_malaka_io_error,
+};
 use crate::crypto::{
     ChunkKind, Passphrase, build_chunk_nonce, derive_key, random_nonce_prefix, random_salt,
 };
 use crate::error::MalakaError;
-use crate::format::{AuthMode, HEADER_SIZE, HeaderInfo, POLY1305_TAG_LEN};
+use crate::format::{
+    AuthMode, CompressionId, FORMAT_VERSION_1, FORMAT_VERSION_2, HEADER_SIZE, HeaderInfo,
+    POLY1305_TAG_LEN, PayloadKind,
+};
 use crate::naming::{
-    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_output_path,
-    validate_decrypted_basename, validate_lock_file_handle, validate_unlock_file_handle,
+    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_directory_path,
+    resolve_unlock_output_path, validate_decrypted_basename, validate_lock_file_handle,
+    validate_unlock_file_handle,
 };
 
 /// Maximum plaintext byte length of a filename inside Chunk 0 metadata (`u16::MAX`).
@@ -26,11 +36,20 @@ const MAX_METADATA_NAME_LEN: usize = 65_535;
 /// Poly1305 authentication tag length as `u32`.
 const TAG_LEN_U32: u32 = 16;
 
-/// Minimum ciphertext byte length of Chunk 0 (`u16` length + >=1B filename + Poly1305 tag).
-const MIN_CHUNK0_CT_LEN: u32 = 2 + 1 + TAG_LEN_U32;
+/// Minimum ciphertext byte length of v1 Chunk 0 (`u16` length + >=1B filename + Poly1305 tag).
+const MIN_V1_CHUNK0_CT_LEN: u32 = 2 + 1 + TAG_LEN_U32;
 
-/// Maximum ciphertext byte length of Chunk 0 (`2 + 65535 + 16`).
-const MAX_CHUNK0_CT_LEN: u32 = 2 + 65_535 + TAG_LEN_U32;
+/// Maximum ciphertext byte length of v1 Chunk 0 (`2 + 65535 + 16`).
+const MAX_V1_CHUNK0_CT_LEN: u32 = 2 + 65_535 + TAG_LEN_U32;
+
+/// Minimum ciphertext byte length of v2 Chunk 0 (`u8` kind + `u8` comp + `u16` len + >=1B name + tag).
+const MIN_V2_CHUNK0_CT_LEN: u32 = 4 + 1 + TAG_LEN_U32;
+
+/// Maximum ciphertext byte length of v2 Chunk 0 (`4 + 65535 + 16`).
+const MAX_V2_CHUNK0_CT_LEN: u32 = 4 + 65_535 + TAG_LEN_U32;
+
+/// Streaming copy buffer size for v2 single-file encryption/decryption (`64 KiB`).
+const STREAM_COPY_BUF_SIZE: usize = 65_536;
 
 /// Current stage of an encryption or decryption operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +148,264 @@ where
         cancel,
         on_progress,
     )
+}
+
+/// Encrypts a single regular file OR a directory into a sibling `.mlk` v2 container with
+/// configurable compression, progress updates, and cancellation support.
+///
+/// Leaves the original file or directory untouched. Directories are archived as streaming POSIX
+/// tar payloads without writing any plaintext temporary files to disk.
+///
+/// # Errors
+///
+/// Returns [`MalakaError::Cancelled`] if `cancel` is set to `true`,
+/// [`MalakaError::SymlinkNotSupported`] if the input or any directory entry is a symbolic link,
+/// [`MalakaError::FileTooLarge`] if plaintext exceeds `1 GiB`, or other [`MalakaError`] variants
+/// on validation, cryptographic, or I/O failure. Any partial sibling temp file is removed on drop.
+pub fn encrypt_path_with_options<F>(
+    input_path: impl AsRef<Path>,
+    passphrase: &Passphrase,
+    options: EncryptOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    let salt = random_salt()?;
+    let nonce_prefix = random_nonce_prefix()?;
+    let header = HeaderInfo::new_v2_passphrase(salt, nonce_prefix);
+    encrypt_path_with_header(
+        input_path.as_ref(),
+        passphrase,
+        &header,
+        options,
+        cancel,
+        on_progress,
+    )
+}
+
+pub(crate) fn encrypt_path_with_header<F>(
+    input_path: &Path,
+    passphrase: &Passphrase,
+    header: &HeaderInfo,
+    options: EncryptOptions,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    check_cancelled(cancel)?;
+    header.validate_limits()?;
+    if header.version != FORMAT_VERSION_2 {
+        return Err(MalakaError::UnsupportedVersion {
+            version: header.version,
+        });
+    }
+    if header.auth_mode != AuthMode::Passphrase {
+        return Err(MalakaError::AuthModeNotImplemented {
+            mode: header.auth_mode,
+        });
+    }
+
+    let meta = fs::symlink_metadata(input_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(MalakaError::SymlinkNotSupported);
+    }
+
+    let max_chunk_name_len = usize::try_from(header.chunk_size)
+        .unwrap_or(MAX_METADATA_NAME_LEN)
+        .saturating_sub(4)
+        .min(MAX_METADATA_NAME_LEN);
+
+    if meta.is_dir() {
+        return encrypt_directory_v2(
+            input_path,
+            passphrase,
+            header,
+            options,
+            max_chunk_name_len,
+            cancel,
+            &mut on_progress,
+        );
+    }
+
+    if !meta.is_file() {
+        return Err(MalakaError::NotARegularFile);
+    }
+
+    encrypt_single_file_v2(
+        input_path,
+        passphrase,
+        header,
+        options,
+        max_chunk_name_len,
+        cancel,
+        &mut on_progress,
+    )
+}
+
+fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
+    input_path: &Path,
+    passphrase: &Passphrase,
+    header: &HeaderInfo,
+    options: EncryptOptions,
+    max_chunk_name_len: usize,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<PathBuf, MalakaError> {
+    let scan = scan_directory_with_cancel(input_path, cancel)?;
+    if scan.dir_name.len() > max_chunk_name_len {
+        return Err(MalakaError::InvalidFilename {
+            reason: "directory name exceeds metadata chunk capacity",
+        });
+    }
+    let (compression_id, deflate_level) =
+        resolve_compression(options.compression, true, &scan.dir_name);
+
+    on_progress(ProgressUpdate {
+        stage: OperationStage::DerivingKey,
+        bytes_processed: 0,
+        total_bytes: scan.total_bytes,
+    });
+    check_cancelled(cancel)?;
+    let key = derive_key(passphrase, header)?;
+    check_cancelled(cancel)?;
+
+    let (temp_file, guard) = TempFileGuard::create_sibling(&scan.parent_dir)?;
+    let mut writer = io::BufWriter::new(temp_file);
+    let chunk_writer = start_v2_chunk_writer(
+        &mut writer,
+        header,
+        &key,
+        PayloadKind::DirectoryTar,
+        compression_id,
+        &scan.dir_name,
+        cancel,
+    )?;
+
+    match compression_id {
+        CompressionId::None => {
+            let chunk_writer = pack_directory_tar(
+                input_path,
+                chunk_writer,
+                scan.total_bytes,
+                cancel,
+                on_progress,
+            )?;
+            chunk_writer.finish()?;
+        }
+        CompressionId::Deflate => {
+            let encoder = DeflateEncoder::new(chunk_writer, deflate_level);
+            let encoder =
+                pack_directory_tar(input_path, encoder, scan.total_bytes, cancel, on_progress)?;
+            let chunk_writer = encoder.finish().map_err(unwrap_malaka_io_error)?;
+            chunk_writer.finish()?;
+        }
+    }
+
+    writer.flush()?;
+    let file = writer
+        .into_inner()
+        .map_err(|err| MalakaError::Io(err.into_error()))?;
+    file.sync_all()?;
+    drop(file);
+
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate {
+        stage: OperationStage::Finalizing,
+        bytes_processed: scan.total_bytes,
+        total_bytes: scan.total_bytes,
+    });
+
+    guard.commit(|| resolve_lock_output_path(input_path))
+}
+
+fn encrypt_single_file_v2<F: FnMut(ProgressUpdate)>(
+    input_path: &Path,
+    passphrase: &Passphrase,
+    header: &HeaderInfo,
+    options: EncryptOptions,
+    max_chunk_name_len: usize,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<PathBuf, MalakaError> {
+    let _precheck = crate::naming::validate_lock_input(input_path)?;
+    let input_file = File::open(input_path)?;
+    let input = validate_lock_file_handle(input_path, &input_file)?;
+    if input.file_name.len() > max_chunk_name_len {
+        return Err(MalakaError::InvalidFilename {
+            reason: "filename exceeds metadata chunk capacity",
+        });
+    }
+
+    let (compression_id, deflate_level) =
+        resolve_compression(options.compression, false, &input.file_name);
+
+    on_progress(ProgressUpdate {
+        stage: OperationStage::DerivingKey,
+        bytes_processed: 0,
+        total_bytes: input.size_bytes,
+    });
+    check_cancelled(cancel)?;
+    let key = derive_key(passphrase, header)?;
+    check_cancelled(cancel)?;
+
+    let (temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
+    let mut writer = io::BufWriter::new(temp_file);
+    let chunk_writer = start_v2_chunk_writer(
+        &mut writer,
+        header,
+        &key,
+        PayloadKind::SingleFile,
+        compression_id,
+        &input.file_name,
+        cancel,
+    )?;
+
+    let reader = input_file.take(MAX_FILE_SIZE + 1);
+    match compression_id {
+        CompressionId::None => {
+            let mut chunk_writer = chunk_writer;
+            copy_plaintext_for_v2_single_file(
+                reader,
+                &mut chunk_writer,
+                input.size_bytes,
+                cancel,
+                on_progress,
+            )?;
+            chunk_writer.finish()?;
+        }
+        CompressionId::Deflate => {
+            let mut encoder = DeflateEncoder::new(chunk_writer, deflate_level);
+            copy_plaintext_for_v2_single_file(
+                reader,
+                &mut encoder,
+                input.size_bytes,
+                cancel,
+                on_progress,
+            )?;
+            let chunk_writer = encoder.finish().map_err(unwrap_malaka_io_error)?;
+            chunk_writer.finish()?;
+        }
+    }
+
+    writer.flush()?;
+    let file = writer
+        .into_inner()
+        .map_err(|err| MalakaError::Io(err.into_error()))?;
+    file.sync_all()?;
+    drop(file);
+
+    check_cancelled(cancel)?;
+    on_progress(ProgressUpdate {
+        stage: OperationStage::Finalizing,
+        bytes_processed: input.size_bytes,
+        total_bytes: input.size_bytes,
+    });
+
+    guard.commit(|| resolve_lock_output_path(input_path))
 }
 
 pub(crate) fn encrypt_file_with_header<F>(
@@ -376,7 +653,10 @@ pub fn decrypt_file(
     decrypt_file_with_progress(input_path, passphrase, &never_cancel, |_| {})
 }
 
-/// Decrypts an `.mlk` v1 file with progress and cancellation hooks.
+/// Decrypts an `.mlk` v1 or v2 file with progress and cancellation hooks.
+///
+/// Transparently handles both v1 single-file containers and v2 containers (uncompressed or
+/// DEFLATE-compressed single files and directory archives).
 ///
 /// # Examples
 ///
@@ -396,17 +676,36 @@ pub fn decrypt_file(
 /// # Errors
 ///
 /// Returns [`MalakaError::Cancelled`] if `cancel` is set to `true`, or other [`MalakaError`]
-/// variants on wrong passphrase, tampering, truncation, unsafe filenames, or I/O failure.
+/// variants on wrong passphrase, tampering, truncation, unsafe filenames, decompression bombs,
+/// or I/O failure.
 pub fn decrypt_file_with_progress<F>(
     input_path: impl AsRef<Path>,
     passphrase: &Passphrase,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    decrypt_file_with_limit(
+        input_path.as_ref(),
+        passphrase,
+        MAX_EXTRACTED_SIZE,
+        cancel,
+        on_progress,
+    )
+}
+
+pub(crate) fn decrypt_file_with_limit<F>(
+    input_path: &Path,
+    passphrase: &Passphrase,
+    max_extracted_size: u64,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<PathBuf, MalakaError>
 where
     F: FnMut(ProgressUpdate),
 {
-    let input_path = input_path.as_ref();
     check_cancelled(cancel)?;
     let _precheck = crate::naming::validate_unlock_input(input_path)?;
     let input_file = File::open(input_path)?;
@@ -433,22 +732,40 @@ where
 
     let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
 
-    // Authenticate and decode Chunk 0 before touching disk for the output temp file.
-    let original_basename = read_and_decrypt_metadata(
-        &mut reader,
-        &cipher,
-        &header.nonce_prefix,
-        &header_bytes,
-        header.chunk_size,
-    )?;
+    // Authenticate and decode Chunk 0 before touching disk for the output temp file/dir.
+    let meta = read_and_decrypt_metadata(&mut reader, &cipher, &header, &header_bytes)?;
 
-    // Write directly to the temp file handle (no BufWriter) so plaintext chunks never sit
-    // in an un-zeroized standard library heap buffer.
-    let (mut temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
+    if header.version == FORMAT_VERSION_1 {
+        // Write directly to the temp file handle (no BufWriter) so plaintext chunks never sit
+        // in an un-zeroized standard library heap buffer.
+        let (mut temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
 
-    decrypt_payload_chunks(
+        decrypt_payload_chunks(
+            &mut reader,
+            &mut temp_file,
+            &cipher,
+            &header,
+            &header_bytes,
+            input.size_bytes,
+            cancel,
+            &mut on_progress,
+        )?;
+
+        temp_file.sync_all()?;
+        drop(temp_file);
+
+        check_cancelled(cancel)?;
+        on_progress(ProgressUpdate {
+            stage: OperationStage::Finalizing,
+            bytes_processed: input.size_bytes,
+            total_bytes: input.size_bytes,
+        });
+
+        return guard.commit(|| resolve_unlock_output_path(&input.parent_dir, &meta.root_name));
+    }
+
+    let mut chunk_reader = ChunkDecryptReader::new(
         &mut reader,
-        &mut temp_file,
         &cipher,
         &header,
         &header_bytes,
@@ -457,31 +774,123 @@ where
         &mut on_progress,
     )?;
 
-    temp_file.sync_all()?;
-    drop(temp_file);
+    decrypt_v2_payload(
+        &mut chunk_reader,
+        &meta,
+        &input.parent_dir,
+        input.size_bytes,
+        max_extracted_size,
+        cancel,
+    )
+}
 
-    check_cancelled(cancel)?;
-    on_progress(ProgressUpdate {
-        stage: OperationStage::Finalizing,
-        bytes_processed: input.size_bytes,
-        total_bytes: input.size_bytes,
-    });
+fn decrypt_v2_payload<R: Read, F: FnMut(ProgressUpdate)>(
+    chunk_reader: &mut ChunkDecryptReader<'_, R, F>,
+    meta: &DecryptedMetadata,
+    parent_dir: &Path,
+    total_input_bytes: u64,
+    max_extracted_size: u64,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, MalakaError> {
+    match meta.payload_kind {
+        PayloadKind::SingleFile => {
+            let (mut temp_file, guard) = TempFileGuard::create_sibling(parent_dir)?;
+            let copy_res = match meta.compression {
+                CompressionId::None => {
+                    let mut bounded =
+                        BoundedAntiBombReader::new(&mut *chunk_reader, max_extracted_size);
+                    copy_decrypted_to_file(&mut bounded, &mut temp_file, cancel)
+                }
+                CompressionId::Deflate => {
+                    let decoder = DeflateDecoder::new(&mut *chunk_reader);
+                    let mut bounded = BoundedAntiBombReader::new(decoder, max_extracted_size);
+                    copy_decrypted_to_file(&mut bounded, &mut temp_file, cancel)
+                }
+            };
+            if let Err(err) = copy_res {
+                return Err(resolve_stream_decrypt_error(
+                    chunk_reader,
+                    meta.compression,
+                    err,
+                ));
+            }
+            chunk_reader.finish_and_verify()?;
 
-    guard.commit(|| resolve_unlock_output_path(&input.parent_dir, &original_basename))
+            temp_file.sync_all()?;
+            drop(temp_file);
+
+            check_cancelled(cancel)?;
+            (chunk_reader.on_progress)(ProgressUpdate {
+                stage: OperationStage::Finalizing,
+                bytes_processed: total_input_bytes,
+                total_bytes: total_input_bytes,
+            });
+
+            guard.commit(|| resolve_unlock_output_path(parent_dir, &meta.root_name))
+        }
+        PayloadKind::DirectoryTar => {
+            let extract_res = match meta.compression {
+                CompressionId::None => {
+                    let bounded =
+                        BoundedAntiBombReader::new(&mut *chunk_reader, max_extracted_size);
+                    extract_directory_archive(bounded, parent_dir, cancel)
+                }
+                CompressionId::Deflate => {
+                    let decoder = DeflateDecoder::new(&mut *chunk_reader);
+                    let bounded = BoundedAntiBombReader::new(decoder, max_extracted_size);
+                    extract_directory_archive(bounded, parent_dir, cancel)
+                }
+            };
+            let dir_guard = match extract_res {
+                Ok(guard) => guard,
+                Err(err) => {
+                    return Err(resolve_stream_decrypt_error(
+                        chunk_reader,
+                        meta.compression,
+                        err,
+                    ));
+                }
+            };
+
+            // Authenticate any trailing tar padding and verify Final chunk + no TrailingData
+            // BEFORE atomically committing the extracted directory.
+            chunk_reader.finish_and_verify()?;
+
+            check_cancelled(cancel)?;
+            (chunk_reader.on_progress)(ProgressUpdate {
+                stage: OperationStage::Finalizing,
+                bytes_processed: total_input_bytes,
+                total_bytes: total_input_bytes,
+            });
+
+            dir_guard.commit(|| resolve_unlock_directory_path(parent_dir, &meta.root_name))
+        }
+    }
+}
+
+struct DecryptedMetadata {
+    payload_kind: PayloadKind,
+    compression: CompressionId,
+    root_name: String,
 }
 
 fn read_and_decrypt_metadata<R: Read>(
     reader: &mut R,
     cipher: &XChaCha20Poly1305,
-    nonce_prefix: &[u8; 16],
+    header: &HeaderInfo,
     header_bytes: &[u8; HEADER_SIZE],
-    chunk_size: u32,
-) -> Result<String, MalakaError> {
+) -> Result<DecryptedMetadata, MalakaError> {
     let ct_len = read_opt_u32_le(reader)?.ok_or(MalakaError::UnexpectedEof)?;
-    let max_chunk0_ct = chunk_size
+    let (min_ct, max_ct_cap) = if header.version == FORMAT_VERSION_1 {
+        (MIN_V1_CHUNK0_CT_LEN, MAX_V1_CHUNK0_CT_LEN)
+    } else {
+        (MIN_V2_CHUNK0_CT_LEN, MAX_V2_CHUNK0_CT_LEN)
+    };
+    let max_chunk0_ct = header
+        .chunk_size
         .saturating_add(TAG_LEN_U32)
-        .min(MAX_CHUNK0_CT_LEN);
-    if !(MIN_CHUNK0_CT_LEN..=max_chunk0_ct).contains(&ct_len) {
+        .min(max_ct_cap);
+    if !(min_ct..=max_chunk0_ct).contains(&ct_len) {
         return Err(MalakaError::InvalidChunkLength { length: ct_len });
     }
 
@@ -490,22 +899,484 @@ fn read_and_decrypt_metadata<R: Read>(
     let mut buf = Zeroizing::new(vec![0_u8; ct_len_usize]);
     read_exact_or_eof(reader, &mut buf)?;
 
-    let nonce_bytes = build_chunk_nonce(nonce_prefix, 0, ChunkKind::Intermediate)?;
+    let nonce_bytes = build_chunk_nonce(&header.nonce_prefix, 0, ChunkKind::Intermediate)?;
     let nonce = XNonce::from(nonce_bytes);
     cipher
         .decrypt_in_place(&nonce, header_bytes, &mut *buf)
         .map_err(|_| MalakaError::AuthenticationFailed)?;
 
-    if buf.len() < 2 {
+    if header.version == FORMAT_VERSION_1 {
+        if buf.len() < 2 {
+            return Err(MalakaError::InvalidMetadata);
+        }
+        let name_len = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
+        if buf.len() != 2 + name_len {
+            return Err(MalakaError::InvalidMetadata);
+        }
+        let raw_name = std::str::from_utf8(&buf[2..]).map_err(|_| MalakaError::InvalidMetadata)?;
+        let safe_name = validate_decrypted_basename(raw_name)?;
+        return Ok(DecryptedMetadata {
+            payload_kind: PayloadKind::SingleFile,
+            compression: CompressionId::None,
+            root_name: safe_name.to_owned(),
+        });
+    }
+
+    if buf.len() < 4 {
         return Err(MalakaError::InvalidMetadata);
     }
-    let name_len = usize::from(u16::from_le_bytes([buf[0], buf[1]]));
-    if buf.len() != 2 + name_len {
+    let payload_kind = PayloadKind::try_from(buf[0])?;
+    let compression = CompressionId::try_from(buf[1])?;
+    let name_len = usize::from(u16::from_le_bytes([buf[2], buf[3]]));
+    if buf.len() != 4 + name_len {
         return Err(MalakaError::InvalidMetadata);
     }
-    let raw_name = std::str::from_utf8(&buf[2..]).map_err(|_| MalakaError::InvalidMetadata)?;
+    let raw_name = std::str::from_utf8(&buf[4..]).map_err(|_| MalakaError::InvalidMetadata)?;
     let safe_name = validate_decrypted_basename(raw_name)?;
-    Ok(safe_name.to_owned())
+    Ok(DecryptedMetadata {
+        payload_kind,
+        compression,
+        root_name: safe_name.to_owned(),
+    })
+}
+
+fn start_v2_chunk_writer<'a, W: Write>(
+    writer: &'a mut W,
+    header: &'a HeaderInfo,
+    key: &crate::crypto::DerivedKey,
+    payload_kind: PayloadKind,
+    compression: CompressionId,
+    root_name: &str,
+    cancel: &'a AtomicBool,
+) -> Result<ChunkEncryptWriter<'a, W>, MalakaError> {
+    let header_bytes = header.to_bytes();
+    writer.write_all(&header_bytes)?;
+
+    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+    let chunk_size =
+        usize::try_from(header.chunk_size).map_err(|_| MalakaError::InvalidHeaderParams {
+            reason: "chunk_size does not fit in platform usize",
+        })?;
+
+    // v2 Chunk 0: `u8(payload_kind) || u8(compression_id) || u16_le(name_len) || root_name_utf8`.
+    let name_bytes = root_name.as_bytes();
+    let name_len = u16::try_from(name_bytes.len()).map_err(|_| MalakaError::InvalidFilename {
+        reason: "filename exceeds 65535 bytes",
+    })?;
+    let mut meta_buf = Zeroizing::new(Vec::with_capacity(4 + name_bytes.len() + POLY1305_TAG_LEN));
+    meta_buf.push(payload_kind.as_u8());
+    meta_buf.push(compression.as_u8());
+    meta_buf.extend_from_slice(&name_len.to_le_bytes());
+    meta_buf.extend_from_slice(name_bytes);
+    write_encrypted_chunk(
+        writer,
+        &cipher,
+        &header.nonce_prefix,
+        &header_bytes,
+        0,
+        ChunkKind::Intermediate,
+        &mut meta_buf,
+    )?;
+
+    Ok(ChunkEncryptWriter {
+        writer,
+        cipher,
+        nonce_prefix: header.nonce_prefix,
+        header_bytes,
+        chunk_size,
+        buf: Zeroizing::new(Vec::with_capacity(chunk_size + POLY1305_TAG_LEN)),
+        chunk_index: 1,
+        cancel,
+    })
+}
+
+fn copy_plaintext_for_v2_single_file<R: Read, W: Write, F: FnMut(ProgressUpdate)>(
+    mut reader: R,
+    writer: &mut W,
+    total_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(), MalakaError> {
+    let mut buf = Zeroizing::new(vec![0_u8; STREAM_COPY_BUF_SIZE]);
+    let mut bytes_processed = 0_u64;
+
+    loop {
+        check_cancelled(cancel)?;
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(MalakaError::Io(err)),
+        };
+
+        let n_u64 = u64::try_from(n).map_err(|_| MalakaError::InvalidHeaderParams {
+            reason: "chunk length exceeds u64",
+        })?;
+        bytes_processed = bytes_processed.saturating_add(n_u64);
+        if bytes_processed > MAX_FILE_SIZE {
+            return Err(MalakaError::FileTooLarge {
+                size: bytes_processed,
+                max: MAX_FILE_SIZE,
+            });
+        }
+
+        writer
+            .write_all(&buf[..n])
+            .map_err(unwrap_malaka_io_error)?;
+        on_progress(ProgressUpdate {
+            stage: OperationStage::Encrypting,
+            bytes_processed,
+            total_bytes,
+        });
+    }
+
+    if bytes_processed == 0 {
+        on_progress(ProgressUpdate {
+            stage: OperationStage::Encrypting,
+            bytes_processed: 0,
+            total_bytes,
+        });
+    }
+
+    Ok(())
+}
+
+fn copy_decrypted_to_file<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cancel: &AtomicBool,
+) -> Result<(), MalakaError> {
+    let mut buf = Zeroizing::new(vec![0_u8; STREAM_COPY_BUF_SIZE]);
+    loop {
+        check_cancelled(cancel)?;
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(unwrap_malaka_io_error(err)),
+        };
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(())
+}
+
+fn resolve_stream_decrypt_error<R: Read, F: FnMut(ProgressUpdate)>(
+    chunk_reader: &mut ChunkDecryptReader<'_, R, F>,
+    compression: CompressionId,
+    err: MalakaError,
+) -> MalakaError {
+    if let Some(chunk_err) = chunk_reader.take_error() {
+        return chunk_err;
+    }
+    if matches!(compression, CompressionId::Deflate) {
+        if let MalakaError::Io(io_err) = &err {
+            if matches!(
+                io_err.kind(),
+                ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) {
+                return MalakaError::DecompressionFailed;
+            }
+        }
+    }
+    err
+}
+
+/// Streaming `Write` adapter that frames and encrypts plaintext chunks on the fly.
+///
+/// Holds up to one `chunk_size` buffer in `Zeroizing<Vec<u8>>` so `finish()` can always tag the
+/// last chunk with [`ChunkKind::Final`], matching the `.mlk` chunk framing specification.
+struct ChunkEncryptWriter<'a, W: Write> {
+    writer: &'a mut W,
+    cipher: XChaCha20Poly1305,
+    nonce_prefix: [u8; 16],
+    header_bytes: [u8; HEADER_SIZE],
+    chunk_size: usize,
+    buf: Zeroizing<Vec<u8>>,
+    chunk_index: u64,
+    cancel: &'a AtomicBool,
+}
+
+impl<W: Write> ChunkEncryptWriter<'_, W> {
+    fn flush_intermediate(&mut self) -> Result<(), MalakaError> {
+        write_encrypted_chunk(
+            self.writer,
+            &self.cipher,
+            &self.nonce_prefix,
+            &self.header_bytes,
+            self.chunk_index,
+            ChunkKind::Intermediate,
+            &mut self.buf,
+        )?;
+        self.buf.clear();
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or(MalakaError::ChunkIndexOverflow)?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), MalakaError> {
+        check_cancelled(self.cancel)?;
+        write_encrypted_chunk(
+            self.writer,
+            &self.cipher,
+            &self.nonce_prefix,
+            &self.header_bytes,
+            self.chunk_index,
+            ChunkKind::Final,
+            &mut self.buf,
+        )?;
+        self.buf.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for ChunkEncryptWriter<'_, W> {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let total = data.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(wrap_malaka_io_error(MalakaError::Cancelled));
+        }
+
+        while !data.is_empty() {
+            if self.buf.len() == self.chunk_size {
+                self.flush_intermediate().map_err(wrap_malaka_io_error)?;
+            }
+            let space = self.chunk_size - self.buf.len();
+            let take = data.len().min(space);
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+        }
+
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// Streaming `Read` adapter that decrypts and authenticates `.mlk` payload chunks on demand.
+struct ChunkDecryptReader<'a, R: Read, F: FnMut(ProgressUpdate)> {
+    reader: &'a mut R,
+    cipher: &'a XChaCha20Poly1305,
+    nonce_prefix: [u8; 16],
+    header_bytes: [u8; HEADER_SIZE],
+    max_ct_len: u32,
+    total_input_bytes: u64,
+    cancel: &'a AtomicBool,
+    on_progress: &'a mut F,
+    plain_buf: Zeroizing<Vec<u8>>,
+    plain_pos: usize,
+    next_ct_len: Option<u32>,
+    chunk_index: u64,
+    bytes_processed: u64,
+    finished: bool,
+    last_error: Option<MalakaError>,
+}
+
+impl<'a, R: Read, F: FnMut(ProgressUpdate)> ChunkDecryptReader<'a, R, F> {
+    fn new(
+        reader: &'a mut R,
+        cipher: &'a XChaCha20Poly1305,
+        header: &HeaderInfo,
+        header_bytes: &[u8; HEADER_SIZE],
+        total_input_bytes: u64,
+        cancel: &'a AtomicBool,
+        on_progress: &'a mut F,
+    ) -> Result<Self, MalakaError> {
+        let max_ct_len =
+            header
+                .chunk_size
+                .checked_add(TAG_LEN_U32)
+                .ok_or(MalakaError::InvalidHeaderParams {
+                    reason: "chunk_size overflow",
+                })?;
+        let max_ct_usize =
+            usize::try_from(max_ct_len).map_err(|_| MalakaError::InvalidHeaderParams {
+                reason: "chunk_size does not fit in platform usize",
+            })?;
+        let first_ct_len = read_opt_u32_le(reader)?;
+        if first_ct_len.is_none() {
+            return Err(MalakaError::UnexpectedEof);
+        }
+
+        Ok(Self {
+            reader,
+            cipher,
+            nonce_prefix: header.nonce_prefix,
+            header_bytes: *header_bytes,
+            max_ct_len,
+            total_input_bytes,
+            cancel,
+            on_progress,
+            plain_buf: Zeroizing::new(Vec::with_capacity(max_ct_usize)),
+            plain_pos: 0,
+            next_ct_len: first_ct_len,
+            chunk_index: 1,
+            bytes_processed: 0,
+            finished: false,
+            last_error: None,
+        })
+    }
+
+    fn take_error(&mut self) -> Option<MalakaError> {
+        self.last_error.take()
+    }
+
+    fn fill_next_chunk(&mut self) -> Result<bool, MalakaError> {
+        if self.finished {
+            return Ok(false);
+        }
+        check_cancelled(self.cancel)?;
+
+        let Some(ct_len) = self.next_ct_len else {
+            self.finished = true;
+            return Ok(false);
+        };
+
+        if ct_len < TAG_LEN_U32 || ct_len > self.max_ct_len {
+            return Err(MalakaError::InvalidChunkLength { length: ct_len });
+        }
+        let ct_usize = usize::try_from(ct_len)
+            .map_err(|_| MalakaError::InvalidChunkLength { length: ct_len })?;
+        self.plain_buf.resize(ct_usize, 0);
+        read_exact_or_eof(self.reader, &mut self.plain_buf)?;
+
+        let upcoming = match read_opt_u32_le(self.reader) {
+            Ok(opt) => opt,
+            Err(MalakaError::UnexpectedEof) => return Err(MalakaError::TrailingData),
+            Err(err) => return Err(err),
+        };
+        let kind = if upcoming.is_none() {
+            ChunkKind::Final
+        } else {
+            ChunkKind::Intermediate
+        };
+
+        if matches!(kind, ChunkKind::Intermediate) && ct_len == TAG_LEN_U32 {
+            return Err(MalakaError::InvalidChunkLength { length: ct_len });
+        }
+        if matches!(kind, ChunkKind::Final) && self.chunk_index > 1 && ct_len == TAG_LEN_U32 {
+            return Err(MalakaError::InvalidChunkLength { length: ct_len });
+        }
+
+        let nonce_bytes = build_chunk_nonce(&self.nonce_prefix, self.chunk_index, kind)?;
+        let nonce = XNonce::from(nonce_bytes);
+        self.cipher
+            .decrypt_in_place(&nonce, &self.header_bytes, &mut *self.plain_buf)
+            .map_err(|_| MalakaError::AuthenticationFailed)?;
+
+        let plain_len =
+            u64::try_from(self.plain_buf.len()).map_err(|_| MalakaError::InvalidHeaderParams {
+                reason: "decrypted chunk exceeds u64",
+            })?;
+        self.bytes_processed = self.bytes_processed.saturating_add(plain_len);
+        (self.on_progress)(ProgressUpdate {
+            stage: OperationStage::Decrypting,
+            bytes_processed: self.bytes_processed,
+            total_bytes: self.total_input_bytes,
+        });
+
+        self.plain_pos = 0;
+        self.next_ct_len = upcoming;
+        if upcoming.is_none() {
+            self.finished = true;
+        }
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or(MalakaError::ChunkIndexOverflow)?;
+
+        Ok(true)
+    }
+
+    fn finish_and_verify(&mut self) -> Result<(), MalakaError> {
+        if let Some(err) = self.last_error.take() {
+            return Err(err);
+        }
+        while !self.finished {
+            let _ = self.fill_next_chunk()?;
+        }
+        self.plain_buf.clear();
+        self.plain_pos = 0;
+        Ok(())
+    }
+}
+
+impl<R: Read, F: FnMut(ProgressUpdate)> Read for ChunkDecryptReader<'_, R, F> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.plain_pos >= self.plain_buf.len() {
+            match self.fill_next_chunk() {
+                Ok(true) => {}
+                Ok(false) => return Ok(0),
+                Err(err) => {
+                    self.last_error = Some(err);
+                    return Err(io::Error::other("chunk decryption failed"));
+                }
+            }
+        }
+        let avail = &self.plain_buf[self.plain_pos..];
+        let to_copy = out.len().min(avail.len());
+        out[..to_copy].copy_from_slice(&avail[..to_copy]);
+        self.plain_pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
+/// Hard anti-bomb byte limiter that fails with [`MalakaError::FileTooLarge`] if the inner stream
+/// produces more than `max_size` bytes.
+struct BoundedAntiBombReader<R> {
+    inner: R,
+    remaining: u64,
+    max_size: u64,
+}
+
+impl<R> BoundedAntiBombReader<R> {
+    const fn new(inner: R, max_size: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_size,
+            max_size,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedAntiBombReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0_u8; 1];
+            loop {
+                match self.inner.read(&mut probe) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {
+                        return Err(wrap_malaka_io_error(MalakaError::FileTooLarge {
+                            size: self.max_size.saturating_add(1),
+                            max: self.max_size,
+                        }));
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let cap = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        let to_read = buf.len().min(cap);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        self.remaining = self.remaining.saturating_sub(n_u64);
+        Ok(n)
+    }
 }
 
 #[expect(
@@ -1331,6 +2202,536 @@ mod tests {
                 Err(MalakaError::InvalidChunkLength { .. })
             ),
             "empty final chunk at i>1 must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fast_v2_header(chunk_size: u32) -> HeaderInfo {
+        let mut header = fast_header(chunk_size, AuthMode::Passphrase);
+        header.version = FORMAT_VERSION_2;
+        header
+    }
+
+    fn count_all_temp_artifacts(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(".malaka-tmp-") || name.starts_with(".malaka-dir-tmp-")
+                })
+            })
+            .count()
+    }
+
+    fn inspect_v2_chunk0_metadata(mlk_path: &Path, pass: &Passphrase) -> DecryptedMetadata {
+        let mut file = File::open(mlk_path).expect("open mlk");
+        let header_bytes = read_header_exact(&mut file).expect("read header");
+        let header = HeaderInfo::from_bytes(&header_bytes).expect("parse header");
+        let key = derive_key(pass, &header).expect("derive key");
+        let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
+        read_and_decrypt_metadata(&mut file, &cipher, &header, &header_bytes)
+            .expect("decrypt chunk 0")
+    }
+
+    #[test]
+    fn v2_single_file_auto_compresses_text_and_skips_jpg() {
+        let dir = test_dir("v2_single_compression");
+        let pass = Passphrase::new("v2-single-pass");
+        let cancel = AtomicBool::new(false);
+
+        // Highly compressible text file (128 KiB of repeated text).
+        let txt_src = dir.join("notes.txt");
+        let text_payload = "Malaka offline encryption engine v2 smart compression.\n"
+            .repeat(2_400)
+            .into_bytes();
+        fs::write(&txt_src, &text_payload).expect("write notes.txt");
+
+        let header_txt = fast_v2_header(65_536);
+        let mlk_txt = encrypt_path_with_header(
+            &txt_src,
+            &pass,
+            &header_txt,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt notes.txt");
+
+        let info_txt = inspect_file(&mlk_txt).expect("inspect v2 mlk");
+        assert_eq!(info_txt.version, FORMAT_VERSION_2, "must emit v2 header");
+
+        let meta_txt = inspect_v2_chunk0_metadata(&mlk_txt, &pass);
+        assert_eq!(
+            meta_txt.payload_kind,
+            PayloadKind::SingleFile,
+            "kind mismatch"
+        );
+        assert_eq!(
+            meta_txt.compression,
+            CompressionId::Deflate,
+            "Auto must compress .txt with Deflate"
+        );
+
+        let compressed_size = fs::metadata(&mlk_txt).expect("stat mlk").len();
+        assert!(
+            compressed_size < u64::try_from(text_payload.len()).expect("len u64") / 4,
+            "compressed .mlk ({compressed_size}) should be much smaller than plaintext ({})",
+            text_payload.len()
+        );
+
+        fs::remove_file(&txt_src).expect("remove txt source");
+        let restored_txt = decrypt_file(&mlk_txt, &pass).expect("decrypt v2 txt");
+        assert_eq!(restored_txt, txt_src, "restored txt path mismatch");
+        assert_eq!(
+            fs::read(&restored_txt).expect("read restored txt"),
+            text_payload,
+            "restored txt bytes mismatch"
+        );
+
+        // Already-compressed .jpg must stay CompressionId::None under Auto.
+        let jpg_src = dir.join("photo.JPG");
+        let jpg_payload: Vec<u8> = (0..20_000_usize)
+            .map(|i| u8::try_from((i * 31 + 7) % 256).expect("byte"))
+            .collect();
+        fs::write(&jpg_src, &jpg_payload).expect("write photo.JPG");
+
+        let header_jpg = fast_v2_header(65_536);
+        let mlk_jpg = encrypt_path_with_header(
+            &jpg_src,
+            &pass,
+            &header_jpg,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt photo.JPG");
+
+        let meta_jpg = inspect_v2_chunk0_metadata(&mlk_jpg, &pass);
+        assert_eq!(
+            meta_jpg.compression,
+            CompressionId::None,
+            "Auto must skip compression for .JPG"
+        );
+        fs::remove_file(&jpg_src).expect("remove jpg source");
+        let restored_jpg = decrypt_file(&mlk_jpg, &pass).expect("decrypt v2 jpg");
+        assert_eq!(
+            fs::read(&restored_jpg).expect("read restored jpg"),
+            jpg_payload,
+            "restored jpg bytes mismatch"
+        );
+
+        // 0-byte file with Deflate enabled must round-trip cleanly.
+        let empty_src = dir.join("empty.txt");
+        fs::write(&empty_src, b"").expect("write empty.txt");
+        let header_empty = fast_v2_header(65_536);
+        let mlk_empty = encrypt_path_with_header(
+            &empty_src,
+            &pass,
+            &header_empty,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt empty.txt");
+        fs::remove_file(&empty_src).expect("remove empty source");
+        let restored_empty = decrypt_file(&mlk_empty, &pass).expect("decrypt empty.txt");
+        assert!(
+            fs::read(&restored_empty).expect("read empty").is_empty(),
+            "restored empty file must be 0 bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_folder_roundtrip_nested_empty_dotfiles_unicode_and_collisions() {
+        let dir = test_dir("v2_folder_roundtrip");
+        let pass = Passphrase::new("v2-folder-pass");
+        let cancel = AtomicBool::new(false);
+
+        let root = dir.join("project v1.0");
+        fs::create_dir_all(root.join("src/nested")).expect("mkdir nested");
+        fs::create_dir_all(root.join("empty_sub/deep_empty")).expect("mkdir empty_sub");
+        fs::write(root.join("README.md"), b"# Project\n".repeat(500)).expect("write readme");
+        fs::write(root.join(".env"), b"MODE=offline\n").expect("write dotfile");
+        fs::write(
+            root.join("src/nested/résumé 📄.txt"),
+            "日本語データ".as_bytes(),
+        )
+        .expect("write unicode file");
+
+        let header = fast_v2_header(4_096);
+        let mlk_path = encrypt_path_with_header(
+            &root,
+            &pass,
+            &header,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt folder");
+        assert_eq!(
+            mlk_path,
+            dir.join("project v1.0.mlk"),
+            "dotted folder lock output must preserve full folder name"
+        );
+
+        let meta = inspect_v2_chunk0_metadata(&mlk_path, &pass);
+        assert_eq!(
+            meta.payload_kind,
+            PayloadKind::DirectoryTar,
+            "kind mismatch"
+        );
+        assert_eq!(
+            meta.compression,
+            CompressionId::Deflate,
+            "compression mismatch"
+        );
+        assert_eq!(meta.root_name, "project v1.0", "root_name mismatch");
+
+        // Decrypt while original folder still exists -> collision suffixes to `project v1.0 (1)`.
+        let unlocked = decrypt_file(&mlk_path, &pass).expect("decrypt folder with collision");
+        assert_eq!(
+            unlocked,
+            dir.join("project v1.0 (1)"),
+            "collided folder unlock must suffix without splitting dots"
+        );
+        assert!(
+            unlocked.join("empty_sub/deep_empty").is_dir(),
+            "empty subdirectories must be preserved"
+        );
+        assert_eq!(
+            fs::read(unlocked.join("README.md")).expect("read README"),
+            b"# Project\n".repeat(500),
+            "README contents mismatch"
+        );
+        assert_eq!(
+            fs::read(unlocked.join(".env")).expect("read .env"),
+            b"MODE=offline\n",
+            "dotfile contents mismatch"
+        );
+        assert_eq!(
+            fs::read(unlocked.join("src/nested/résumé 📄.txt")).expect("read unicode"),
+            "日本語データ".as_bytes(),
+            "unicode file contents mismatch"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "no temp files or dirs may remain"
+        );
+
+        // Empty root directory round-trip.
+        let empty_root = dir.join("empty-root");
+        fs::create_dir_all(&empty_root).expect("mkdir empty-root");
+        let empty_header = fast_v2_header(4_096);
+        let empty_mlk = encrypt_path_with_header(
+            &empty_root,
+            &pass,
+            &empty_header,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt empty root");
+        fs::remove_dir(&empty_root).expect("remove empty root");
+        let restored_empty_root = decrypt_file(&empty_mlk, &pass).expect("decrypt empty root");
+        assert_eq!(restored_empty_root, empty_root, "empty root path mismatch");
+        assert!(
+            restored_empty_root.is_dir(),
+            "empty root must be a directory"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn craft_v2_mlk_with_raw_payload(
+        mlk_path: &Path,
+        pass: &Passphrase,
+        payload_kind: PayloadKind,
+        compression: CompressionId,
+        root_name: &str,
+        raw_payload: &[u8],
+    ) {
+        let header = fast_v2_header(4_096);
+        let key = derive_key(pass, &header).expect("derive key");
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let chunk_writer = start_v2_chunk_writer(
+            &mut out,
+            &header,
+            &key,
+            payload_kind,
+            compression,
+            root_name,
+            &cancel,
+        )
+        .expect("start v2 writer");
+        match compression {
+            CompressionId::None => {
+                let mut w = chunk_writer;
+                w.write_all(raw_payload).expect("write payload");
+                w.finish().expect("finish chunks");
+            }
+            CompressionId::Deflate => {
+                let mut enc = DeflateEncoder::new(chunk_writer, flate2::Compression::best());
+                enc.write_all(raw_payload).expect("write deflate payload");
+                let w = enc.finish().expect("finish deflate");
+                w.finish().expect("finish chunks");
+            }
+        }
+        fs::write(mlk_path, out).expect("write crafted v2 mlk");
+    }
+
+    fn build_raw_tar_with_raw_header_path(
+        raw_name_bytes: &[u8],
+        entry_type: tar::EntryType,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(u64::try_from(data.len()).expect("len u64"));
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_uid(0);
+        header.set_gid(0);
+        let raw = header.as_mut_bytes();
+        raw[0..raw_name_bytes.len()].copy_from_slice(raw_name_bytes);
+        header.set_cksum();
+
+        let mut tar_bytes = Vec::new();
+        tar_bytes.extend_from_slice(header.as_bytes());
+        tar_bytes.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar_bytes.resize(tar_bytes.len() + (512 - rem), 0);
+        }
+        // Two 512-byte zero EOF blocks.
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        tar_bytes
+    }
+
+    #[test]
+    fn v2_adversarial_tar_slip_absolute_path_and_symlink_entries_rejected() {
+        let dir = test_dir("v2_adversarial_tar");
+        let pass = Passphrase::new("adversarial-pass");
+
+        // 1. Tar slip (`../evil.txt`).
+        let slip_tar =
+            build_raw_tar_with_raw_header_path(b"../evil.txt", tar::EntryType::Regular, b"pwn");
+        let slip_mlk = dir.join("slip.mlk");
+        craft_v2_mlk_with_raw_payload(
+            &slip_mlk,
+            &pass,
+            PayloadKind::DirectoryTar,
+            CompressionId::None,
+            "victim",
+            &slip_tar,
+        );
+        assert!(
+            matches!(
+                decrypt_file(&slip_mlk, &pass),
+                Err(MalakaError::InvalidFilename { .. })
+            ),
+            "tar slip ../evil.txt must be rejected"
+        );
+        assert!(
+            !dir.join("evil.txt").exists(),
+            "tar slip must not write outside"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "temp dir must be cleaned up"
+        );
+
+        // 2. Absolute path (`/etc/passwd`).
+        let abs_tar =
+            build_raw_tar_with_raw_header_path(b"/etc/passwd", tar::EntryType::Regular, b"pwn");
+        let abs_mlk = dir.join("abs.mlk");
+        craft_v2_mlk_with_raw_payload(
+            &abs_mlk,
+            &pass,
+            PayloadKind::DirectoryTar,
+            CompressionId::Deflate,
+            "victim",
+            &abs_tar,
+        );
+        assert!(
+            matches!(
+                decrypt_file(&abs_mlk, &pass),
+                Err(MalakaError::InvalidFilename { .. })
+            ),
+            "absolute path entry must be rejected"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "temp dir must be cleaned up"
+        );
+
+        // 3. Symlink entry inside tar archive.
+        let sym_tar = build_raw_tar_with_raw_header_path(b"link.txt", tar::EntryType::Symlink, b"");
+        let sym_mlk = dir.join("sym.mlk");
+        craft_v2_mlk_with_raw_payload(
+            &sym_mlk,
+            &pass,
+            PayloadKind::DirectoryTar,
+            CompressionId::None,
+            "victim",
+            &sym_tar,
+        );
+        assert!(
+            matches!(
+                decrypt_file(&sym_mlk, &pass),
+                Err(MalakaError::SymlinkNotSupported)
+            ),
+            "symlink tar entry must be rejected with SymlinkNotSupported"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "temp dir must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_decompression_bomb_rejected_and_cleans_up_temp() {
+        let dir = test_dir("v2_bomb");
+        let pass = Passphrase::new("bomb-pass");
+        let cancel = AtomicBool::new(false);
+
+        // 256 KiB of zeros compresses to < 500 bytes via DEFLATE.
+        let bomb_bytes = vec![0_u8; 256 * 1024];
+        let single_bomb_mlk = dir.join("single_bomb.mlk");
+        craft_v2_mlk_with_raw_payload(
+            &single_bomb_mlk,
+            &pass,
+            PayloadKind::SingleFile,
+            CompressionId::Deflate,
+            "bomb.bin",
+            &bomb_bytes,
+        );
+        assert!(
+            fs::metadata(&single_bomb_mlk).expect("stat bomb").len() < 2048,
+            "compressed bomb fixture should be tiny"
+        );
+
+        let res = decrypt_file_with_limit(&single_bomb_mlk, &pass, 64 * 1024, &cancel, |_| {});
+        assert!(
+            matches!(res, Err(MalakaError::FileTooLarge { .. })),
+            "single-file decompression bomb exceeding limit must fail with FileTooLarge"
+        );
+        assert!(
+            !dir.join("bomb.bin").exists(),
+            "bomb output must not be committed"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "temp file must be cleaned up"
+        );
+
+        // Directory tar decompression bomb.
+        let tar_bomb =
+            build_raw_tar_with_raw_header_path(b"huge.bin", tar::EntryType::Regular, &bomb_bytes);
+        let dir_bomb_mlk = dir.join("dir_bomb.mlk");
+        craft_v2_mlk_with_raw_payload(
+            &dir_bomb_mlk,
+            &pass,
+            PayloadKind::DirectoryTar,
+            CompressionId::Deflate,
+            "bomb_dir",
+            &tar_bomb,
+        );
+        let res_dir = decrypt_file_with_limit(&dir_bomb_mlk, &pass, 64 * 1024, &cancel, |_| {});
+        assert!(
+            matches!(res_dir, Err(MalakaError::FileTooLarge { .. })),
+            "directory decompression bomb exceeding limit must fail with FileTooLarge"
+        );
+        assert!(
+            !dir.join("bomb_dir").exists(),
+            "bomb dir must not be committed"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "temp dir must be cleaned up"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_folder_cancel_mid_operation_cleans_up_temp() {
+        let dir = test_dir("v2_folder_cancel");
+        let pass = Passphrase::new("cancel-folder-pass");
+        let root = dir.join("big-folder");
+        fs::create_dir_all(&root).expect("mkdir");
+        for i in 0..8_u8 {
+            let data = vec![i.wrapping_add(1); 16 * 1024];
+            fs::write(root.join(format!("file_{i}.bin")), data).expect("write file");
+        }
+
+        // Cancel mid-encrypt.
+        let cancel_enc = AtomicBool::new(false);
+        let header = fast_v2_header(4_096);
+        let enc_res = encrypt_path_with_header(
+            &root,
+            &pass,
+            &header,
+            EncryptOptions::default(),
+            &cancel_enc,
+            |progress| {
+                if matches!(progress.stage, OperationStage::Encrypting)
+                    && progress.bytes_processed > 0
+                {
+                    cancel_enc.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(
+            matches!(enc_res, Err(MalakaError::Cancelled)),
+            "mid-folder encrypt cancel must return Cancelled"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "encrypt temp must be deleted"
+        );
+
+        // Encrypt fully, then cancel mid-decrypt.
+        let never = AtomicBool::new(false);
+        let mlk = encrypt_path_with_header(
+            &root,
+            &pass,
+            &fast_v2_header(4_096),
+            EncryptOptions::default(),
+            &never,
+            |_| {},
+        )
+        .expect("encrypt folder");
+        fs::remove_dir_all(&root).expect("remove source folder");
+
+        let cancel_dec = AtomicBool::new(false);
+        let dec_res = decrypt_file_with_progress(&mlk, &pass, &cancel_dec, |progress| {
+            if matches!(progress.stage, OperationStage::Decrypting) {
+                cancel_dec.store(true, Ordering::Release);
+            }
+        });
+        assert!(
+            matches!(dec_res, Err(MalakaError::Cancelled)),
+            "mid-folder decrypt cancel must return Cancelled"
+        );
+        assert!(!root.exists(), "cancelled folder decrypt must not commit");
+        assert_eq!(
+            count_all_temp_artifacts(&dir),
+            0,
+            "decrypt temp dir must be deleted"
         );
 
         let _ = fs::remove_dir_all(&dir);

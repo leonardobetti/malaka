@@ -7,7 +7,8 @@ use malaka_core::HeaderInfo;
 
 use crate::app::MalakaApp;
 use crate::state::{
-    FlowPhase, KeyTypeBadge, OperationMode, SelectedFileInfo, SelectedFileKind, format_bytes,
+    FlowPhase, KeyTypeBadge, OperationMode, SelectedFileInfo, SelectedFileKind, TargetKind,
+    format_bytes,
 };
 use crate::theme::{self, ThemePalette};
 
@@ -144,6 +145,7 @@ pub(crate) fn render_file_section(
     phase: &FlowPhase,
     inline_error: Option<&str>,
     select_button_focus: &FocusHandle,
+    select_folder_button_focus: &FocusHandle,
     palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
@@ -151,7 +153,12 @@ pub(crate) fn render_file_section(
 
     match phase {
         FlowPhase::Idle => {
-            section = section.child(render_idle_dropzone(select_button_focus, palette, cx));
+            section = section.child(render_idle_dropzone(
+                select_button_focus,
+                select_folder_button_focus,
+                palette,
+                cx,
+            ));
         }
         FlowPhase::Ready(file) => {
             section = section.child(render_selected_file_card(file, palette, cx));
@@ -173,6 +180,7 @@ pub(crate) fn render_file_section(
 
 fn render_idle_dropzone(
     select_button_focus: &FocusHandle,
+    select_folder_button_focus: &FocusHandle,
     palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> impl IntoElement {
@@ -211,7 +219,7 @@ fn render_idle_dropzone(
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
-                .child("DROP FILE OR BROWSE"),
+                .child("DROP FILE, FOLDER, OR BROWSE"),
         )
         .child(
             div()
@@ -224,15 +232,30 @@ fn render_idle_dropzone(
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
-                        .child("Drop any file or .mlk container here"),
+                        .child("Drop any file, folder, or .mlk container here"),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("Single file up to 1 GiB · Auto-detects .mlk headers · Original stays untouched"),
-                ),
+                .child(div().text_xs().text_color(palette.text_muted).child(
+                    "Files or folders up to 1 GiB · Smart compression · Original stays untouched",
+                )),
         )
+        .child(render_picker_buttons(
+            select_button_focus,
+            select_folder_button_focus,
+            palette,
+            cx,
+        ))
+}
+
+fn render_picker_buttons(
+    select_button_focus: &FocusHandle,
+    select_folder_button_focus: &FocusHandle,
+    palette: &'static ThemePalette,
+    cx: &mut Context<'_, MalakaApp>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2p5()
         .child(
             div()
                 .id("select-file-btn")
@@ -258,6 +281,27 @@ fn render_idle_dropzone(
                 }))
                 .child("Select File"),
         )
+        .child(
+            div()
+                .id("select-folder-btn")
+                .track_focus(select_folder_button_focus)
+                .focus_visible(move |style| style.border_color(palette.accent_blue))
+                .px_4()
+                .py_2()
+                .rounded(theme::RADIUS_MAX)
+                .border_1()
+                .border_color(palette.border_strong)
+                .bg(palette.bg_interactive)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .cursor_pointer()
+                .hover(move |style| style.bg(palette.bg_interactive_hover))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_folder_picker(window, cx);
+                }))
+                .child("Select Folder"),
+        )
 }
 
 fn render_selected_file_card(
@@ -267,6 +311,15 @@ fn render_selected_file_card(
 ) -> impl IntoElement {
     let size_text = format_bytes(file.size_bytes);
     let file_name = SharedString::from(file.file_name.clone());
+    let folder_file_count = match file.kind {
+        SelectedFileKind::DirectoryForEncrypt { file_count, .. } => Some(file_count),
+        _ => None,
+    };
+    let target_kind = if file.is_directory() {
+        TargetKind::Directory
+    } else {
+        TargetKind::File
+    };
 
     div()
         .id("selected-file-card")
@@ -295,8 +348,13 @@ fn render_selected_file_card(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(render_file_identity(file_name, size_text, palette))
-                .child(render_file_actions(palette, cx)),
+                .child(render_file_identity(
+                    file_name,
+                    size_text,
+                    folder_file_count,
+                    palette,
+                ))
+                .child(render_file_actions(target_kind, palette, cx)),
         )
         .child(render_file_kind_detail(&file.kind, palette))
 }
@@ -304,6 +362,7 @@ fn render_selected_file_card(
 fn render_file_identity(
     file_name: SharedString,
     size_text: String,
+    folder_file_count: Option<usize>,
     palette: &'static ThemePalette,
 ) -> Div {
     div()
@@ -319,6 +378,9 @@ fn render_file_identity(
                 .truncate()
                 .child(file_name),
         )
+        .when_some(folder_file_count, |row, count| {
+            row.child(render_folder_badge(count, palette))
+        })
         .child(
             div()
                 .px_2()
@@ -333,7 +395,30 @@ fn render_file_identity(
         )
 }
 
-fn render_file_actions(palette: &'static ThemePalette, cx: &mut Context<'_, MalakaApp>) -> Div {
+fn render_folder_badge(file_count: usize, palette: &'static ThemePalette) -> Div {
+    let label = if file_count == 1 {
+        "Folder · 1 file".to_owned()
+    } else {
+        format!("Folder · {file_count} files")
+    };
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(theme::RADIUS_MAX)
+        .border_1()
+        .border_color(palette.accent_blue)
+        .bg(palette.accent_blue_muted)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_primary)
+        .child(label)
+}
+
+fn render_file_actions(
+    target_kind: TargetKind,
+    palette: &'static ThemePalette,
+    cx: &mut Context<'_, MalakaApp>,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -355,8 +440,9 @@ fn render_file_actions(palette: &'static ThemePalette, cx: &mut Context<'_, Mala
                         .bg(palette.bg_interactive_hover)
                         .text_color(palette.text_primary)
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_file_picker(window, cx);
+                .on_click(cx.listener(move |this, _, window, cx| match target_kind {
+                    TargetKind::Directory => this.open_folder_picker(window, cx),
+                    TargetKind::File => this.open_file_picker(window, cx),
                 }))
                 .child("Change"),
         )
@@ -385,6 +471,10 @@ fn render_file_actions(palette: &'static ThemePalette, cx: &mut Context<'_, Mala
 }
 
 fn render_locked_file_summary(file: &SelectedFileInfo, palette: &'static ThemePalette) -> Div {
+    let folder_file_count = match file.kind {
+        SelectedFileKind::DirectoryForEncrypt { file_count, .. } => Some(file_count),
+        _ => None,
+    };
     div()
         .w_full()
         .p_4()
@@ -406,23 +496,33 @@ fn render_locked_file_summary(file: &SelectedFileInfo, palette: &'static ThemePa
         )
         .child(
             div()
-                .px_2()
-                .py_0p5()
-                .rounded(theme::RADIUS_MAX)
-                .border_1()
-                .border_color(palette.border_hairline)
-                .bg(palette.bg_card)
-                .text_xs()
-                .text_color(palette.text_secondary)
-                .child(format_bytes(file.size_bytes)),
+                .flex()
+                .items_center()
+                .gap_2()
+                .when_some(folder_file_count, |row, count| {
+                    row.child(render_folder_badge(count, palette))
+                })
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(theme::RADIUS_MAX)
+                        .border_1()
+                        .border_color(palette.border_hairline)
+                        .bg(palette.bg_card)
+                        .text_xs()
+                        .text_color(palette.text_secondary)
+                        .child(format_bytes(file.size_bytes)),
+                ),
         )
 }
 
 fn render_file_kind_detail(kind: &SelectedFileKind, palette: &'static ThemePalette) -> Div {
     match kind {
-        SelectedFileKind::PlainForEncrypt { predicted_output } => {
-            render_encrypt_output_preview(predicted_output, palette)
-        }
+        SelectedFileKind::PlainForEncrypt { predicted_output }
+        | SelectedFileKind::DirectoryForEncrypt {
+            predicted_output, ..
+        } => render_encrypt_output_preview(predicted_output, palette),
         SelectedFileKind::MlkForDecrypt { header, key_type } => {
             render_decrypt_key_badge(header, *key_type, palette)
         }

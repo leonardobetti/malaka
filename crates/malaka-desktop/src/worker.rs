@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 use malaka_core::{
-    Passphrase, ProgressUpdate, decrypt_file_with_progress, encrypt_file_with_progress,
+    EncryptOptions, Passphrase, ProgressUpdate, decrypt_file_with_progress,
+    encrypt_path_with_options,
 };
 
 use crate::state::OperationMode;
@@ -43,7 +44,7 @@ pub(crate) struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Spawns a background OS thread executing `encrypt_file_with_progress` or
+    /// Spawns a background OS thread executing `encrypt_path_with_options` or
     /// `decrypt_file_with_progress`.
     pub(crate) fn spawn(mode: OperationMode, input_path: PathBuf, passphrase: Passphrase) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -55,9 +56,10 @@ impl WorkerHandle {
             .spawn(move || {
                 let progress_tx = tx.clone();
                 let result = match mode {
-                    OperationMode::Encrypt => encrypt_file_with_progress(
+                    OperationMode::Encrypt => encrypt_path_with_options(
                         &input_path,
                         &passphrase,
+                        EncryptOptions::default(),
                         &cancel_worker,
                         |update| {
                             let _ = progress_tx.send(WorkerEvent::Progress(update));
@@ -207,6 +209,85 @@ mod tests {
 
         let restored = out_plain.expect("worker should finish decrypting before timeout");
         assert_eq!(fs::read(&restored).expect("read restored"), content);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_handle_encrypts_and_decrypts_nested_folder_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("malaka-worker-folder-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folder = dir.join("vault");
+        let nested = folder.join("docs/sub");
+        fs::create_dir_all(&nested).expect("create nested folder");
+        fs::write(folder.join("readme.txt"), b"top level secret").expect("write top file");
+        fs::write(
+            nested.join("notes.md"),
+            b"nested markdown content repeated ".repeat(64),
+        )
+        .expect("write nested file");
+
+        let enc_handle = WorkerHandle::spawn(
+            OperationMode::Encrypt,
+            folder.clone(),
+            Passphrase::new("folder-passphrase-test-42"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut out_mlk = None;
+        while Instant::now() < deadline {
+            let outcome = enc_handle.drain_events();
+            for event in outcome.events {
+                if let WorkerEvent::Finished(res) = event {
+                    out_mlk = Some(res.expect("worker folder encryption should succeed"));
+                }
+            }
+            if out_mlk.is_some() || outcome.disconnected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mlk_path = out_mlk.expect("worker should finish encrypting folder before timeout");
+        assert!(mlk_path.is_file(), "encrypted folder container must exist");
+
+        let dec_handle = WorkerHandle::spawn(
+            OperationMode::Decrypt,
+            mlk_path,
+            Passphrase::new("folder-passphrase-test-42"),
+        );
+        let dec_deadline = Instant::now() + Duration::from_secs(15);
+        let mut out_dir = None;
+        while Instant::now() < dec_deadline {
+            let outcome = dec_handle.drain_events();
+            for event in outcome.events {
+                if let WorkerEvent::Finished(res) = event {
+                    out_dir = Some(res.expect("worker folder decryption should succeed"));
+                }
+            }
+            if out_dir.is_some() || outcome.disconnected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let restored_dir = out_dir.expect("worker should finish decrypting folder before timeout");
+        assert!(
+            restored_dir.is_dir(),
+            "decrypted output must be a directory"
+        );
+        assert_ne!(
+            restored_dir, folder,
+            "original folder must remain untouched via collision-safe output path"
+        );
+        assert_eq!(
+            fs::read(restored_dir.join("readme.txt")).expect("read restored top file"),
+            b"top level secret"
+        );
+        assert_eq!(
+            fs::read(restored_dir.join("docs/sub/notes.md")).expect("read restored nested file"),
+            b"nested markdown content repeated ".repeat(64)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
