@@ -13,7 +13,7 @@ use crate::input::{
     FieldValidation, PassphraseInput, PassphraseInputEvent, bind_passphrase_input_keys,
 };
 use crate::state::{AppState, FlowPhase, OperationMode};
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 use crate::views::dropzone::{ModeToggleState, render_file_section, render_header};
 use crate::views::modal::render_completion_modal;
 use crate::views::passphrase::render_passphrase_section;
@@ -68,6 +68,11 @@ impl MalakaApp {
             cx.subscribe(&confirm_input, |this, _, _: &PassphraseInputEvent, cx| {
                 this.state.clear_inline_error();
                 this.sync_inputs(cx);
+            }),
+            cx.observe_window_appearance(window, |this, _window, cx| {
+                this.passphrase_input.update(cx, |_, cx| cx.notify());
+                this.confirm_input.update(cx, |_, cx| cx.notify());
+                cx.notify();
             }),
         ];
 
@@ -326,12 +331,13 @@ impl MalakaApp {
         }
     }
 
-    fn render_body(&self, cx: &mut Context<'_, Self>) -> Div {
+    fn render_body(&self, palette: &'static ThemePalette, cx: &mut Context<'_, Self>) -> Div {
         match &self.state.phase {
             FlowPhase::Idle => div().flex().flex_col().gap_4().child(render_file_section(
                 &self.state.phase,
                 self.state.inline_error.as_deref(),
                 &self.select_button_focus,
+                palette,
                 cx,
             )),
             FlowPhase::Ready(file) => div()
@@ -342,6 +348,7 @@ impl MalakaApp {
                     &self.state.phase,
                     self.state.inline_error.as_deref(),
                     &self.select_button_focus,
+                    palette,
                     cx,
                 ))
                 .child(render_passphrase_section(
@@ -350,6 +357,7 @@ impl MalakaApp {
                     &self.passphrase_input,
                     &self.confirm_input,
                     &self.submit_focus,
+                    palette,
                     cx,
                 )),
             FlowPhase::Processing {
@@ -372,6 +380,7 @@ impl MalakaApp {
                         &self.state.phase,
                         None,
                         &self.select_button_focus,
+                        palette,
                         cx,
                     ))
                     .child(render_progress_section(
@@ -381,6 +390,7 @@ impl MalakaApp {
                         *total_bytes,
                         cancel_status,
                         &self.cancel_focus,
+                        palette,
                         cx,
                     ))
             }
@@ -390,7 +400,8 @@ impl MalakaApp {
 }
 
 impl Render for MalakaApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_appearance(window.appearance());
         let toggle_state = match self.state.phase {
             FlowPhase::Idle | FlowPhase::Ready(_) => ModeToggleState::Interactive,
             FlowPhase::Processing { .. } | FlowPhase::CompletedModal { .. } => {
@@ -398,13 +409,14 @@ impl Render for MalakaApp {
             }
         };
 
-        let body = self.render_body(cx);
+        let body = self.render_body(palette, cx);
         let modal_overlay =
             if let FlowPhase::CompletedModal { mode, output_path } = &self.state.phase {
                 Some(render_completion_modal(
                     *mode,
                     output_path,
                     &self.ok_focus,
+                    palette,
                     cx,
                 ))
             } else {
@@ -424,8 +436,8 @@ impl Render for MalakaApp {
             .on_action(cx.listener(Self::on_cancel_or_back))
             .relative()
             .size_full()
-            .bg(theme::bg_canvas())
-            .text_color(theme::text_primary())
+            .bg(palette.bg_canvas)
+            .text_color(palette.text_primary)
             .p_6()
             .flex()
             .flex_col()
@@ -438,12 +450,12 @@ impl Render for MalakaApp {
                     .p_6()
                     .rounded(theme::RADIUS_MAX)
                     .border_1()
-                    .border_color(theme::border_hairline())
-                    .bg(theme::bg_card())
+                    .border_color(palette.border_hairline)
+                    .bg(palette.bg_card)
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .child(render_header(self.state.mode, toggle_state, cx))
+                    .child(render_header(self.state.mode, toggle_state, palette, cx))
                     .child(body),
             )
             .when_some(modal_overlay, gpui::ParentElement::child)

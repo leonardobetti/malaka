@@ -9,7 +9,7 @@ use crate::app::MalakaApp;
 use crate::state::{
     FlowPhase, KeyTypeBadge, OperationMode, SelectedFileInfo, SelectedFileKind, format_bytes,
 };
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModeToggleState {
@@ -27,6 +27,7 @@ enum PillSelection {
 pub(crate) fn render_header(
     mode: OperationMode,
     locked: ModeToggleState,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
     let encrypt_sel = if mode == OperationMode::Encrypt {
@@ -45,14 +46,14 @@ pub(crate) fn render_header(
         .items_center()
         .justify_between()
         .gap_4()
-        .child(render_brand_lockup())
+        .child(render_brand_lockup(palette))
         .child(
             div()
                 .p_1()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_inset())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_inset)
                 .flex()
                 .items_center()
                 .gap_1()
@@ -61,6 +62,7 @@ pub(crate) fn render_header(
                     OperationMode::Encrypt,
                     encrypt_sel,
                     locked,
+                    palette,
                     cx,
                 ))
                 .child(mode_pill(
@@ -68,12 +70,13 @@ pub(crate) fn render_header(
                     OperationMode::Decrypt,
                     decrypt_sel,
                     locked,
+                    palette,
                     cx,
                 )),
         )
 }
 
-fn render_brand_lockup() -> Div {
+fn render_brand_lockup(palette: &'static ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -82,13 +85,13 @@ fn render_brand_lockup() -> Div {
             div()
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child("Malaka"),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(theme::text_muted())
+                .text_color(palette.text_muted)
                 .child("Offline encryption · Argon2id + XChaCha20"),
         )
 }
@@ -98,6 +101,7 @@ fn mode_pill(
     target: OperationMode,
     selection: PillSelection,
     locked: ModeToggleState,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> impl IntoElement {
     let is_active = selection == PillSelection::Active;
@@ -111,22 +115,22 @@ fn mode_pill(
         .flex()
         .items_center()
         .when(is_active, |pill| {
-            pill.bg(theme::bg_interactive())
+            pill.bg(palette.bg_interactive)
                 .border_1()
-                .border_color(theme::border_strong())
-                .text_color(theme::text_primary())
+                .border_color(palette.border_strong)
+                .text_color(palette.text_primary)
         })
         .when(!is_active, |pill| {
             pill.border_1()
-                .border_color(theme::bg_inset())
-                .text_color(theme::text_secondary())
+                .border_color(palette.bg_inset)
+                .text_color(palette.text_secondary)
         })
         .child(target.label());
 
     if locked == ModeToggleState::Interactive {
         el = el
             .cursor_pointer()
-            .hover(|style| style.text_color(theme::text_primary()))
+            .hover(move |style| style.text_color(palette.text_primary))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.switch_mode(target, window, cx);
             }));
@@ -140,26 +144,27 @@ pub(crate) fn render_file_section(
     phase: &FlowPhase,
     inline_error: Option<&str>,
     select_button_focus: &FocusHandle,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
     let mut section = div().flex().flex_col().gap_3();
 
     match phase {
         FlowPhase::Idle => {
-            section = section.child(render_idle_dropzone(select_button_focus, cx));
+            section = section.child(render_idle_dropzone(select_button_focus, palette, cx));
         }
         FlowPhase::Ready(file) => {
-            section = section.child(render_selected_file_card(file, cx));
+            section = section.child(render_selected_file_card(file, palette, cx));
         }
         FlowPhase::Processing { file, .. } => {
-            section = section.child(render_locked_file_summary(file));
+            section = section.child(render_locked_file_summary(file, palette));
         }
         FlowPhase::CompletedModal { .. } => {}
     }
 
     if matches!(phase, FlowPhase::Idle) {
         if let Some(err) = inline_error {
-            section = section.child(render_error_banner(err));
+            section = section.child(render_error_banner(err, palette));
         }
     }
 
@@ -168,6 +173,7 @@ pub(crate) fn render_file_section(
 
 fn render_idle_dropzone(
     select_button_focus: &FocusHandle,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> impl IntoElement {
     div()
@@ -177,17 +183,17 @@ fn render_idle_dropzone(
         .py_8()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::border_hairline())
-        .bg(theme::bg_inset())
+        .border_color(palette.border_hairline)
+        .bg(palette.bg_inset)
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
         .gap_4()
-        .on_drag_over(|style, _: &ExternalPaths, _, _| {
+        .on_drag_over(move |style, _: &ExternalPaths, _, _| {
             style
-                .border_color(theme::accent_blue())
-                .bg(theme::accent_blue_muted())
+                .border_color(palette.accent_blue)
+                .bg(palette.accent_blue_muted)
         })
         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
             if let Some(first) = paths.paths().first() {
@@ -200,11 +206,11 @@ fn render_idle_dropzone(
                 .py_1()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_strong())
-                .bg(theme::bg_card())
+                .border_color(palette.border_strong)
+                .bg(palette.bg_card)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_secondary())
+                .text_color(palette.text_secondary)
                 .child("DROP FILE OR BROWSE"),
         )
         .child(
@@ -217,13 +223,13 @@ fn render_idle_dropzone(
                     div()
                         .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text_primary())
+                        .text_color(palette.text_primary)
                         .child("Drop any file or .mlk container here"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::text_muted())
+                        .text_color(palette.text_muted)
                         .child("Single file up to 1 GiB · Auto-detects .mlk headers · Original stays untouched"),
                 ),
         )
@@ -231,21 +237,21 @@ fn render_idle_dropzone(
             div()
                 .id("select-file-btn")
                 .track_focus(select_button_focus)
-                .focus_visible(|style| style.border_color(theme::text_primary()))
+                .focus_visible(move |style| style.border_color(palette.text_primary))
                 .px_4()
                 .py_2()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::accent_blue())
-                .bg(theme::accent_blue())
+                .border_color(palette.accent_blue)
+                .bg(palette.accent_blue)
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_on_accent())
+                .text_color(palette.text_on_accent)
                 .cursor_pointer()
-                .hover(|style| {
+                .hover(move |style| {
                     style
-                        .bg(theme::accent_blue_hover())
-                        .border_color(theme::accent_blue_hover())
+                        .bg(palette.accent_blue_hover)
+                        .border_color(palette.accent_blue_hover)
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_file_picker(window, cx);
@@ -256,6 +262,7 @@ fn render_idle_dropzone(
 
 fn render_selected_file_card(
     file: &SelectedFileInfo,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> impl IntoElement {
     let size_text = format_bytes(file.size_bytes);
@@ -267,15 +274,15 @@ fn render_selected_file_card(
         .p_4()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::border_hairline())
-        .bg(theme::bg_inset())
+        .border_color(palette.border_hairline)
+        .bg(palette.bg_inset)
         .flex()
         .flex_col()
         .gap_3()
-        .on_drag_over(|style, _: &ExternalPaths, _, _| {
+        .on_drag_over(move |style, _: &ExternalPaths, _, _| {
             style
-                .border_color(theme::accent_blue())
-                .bg(theme::accent_blue_muted())
+                .border_color(palette.accent_blue)
+                .bg(palette.accent_blue_muted)
         })
         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
             if let Some(first) = paths.paths().first() {
@@ -288,13 +295,17 @@ fn render_selected_file_card(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(render_file_identity(file_name, size_text))
-                .child(render_file_actions(cx)),
+                .child(render_file_identity(file_name, size_text, palette))
+                .child(render_file_actions(palette, cx)),
         )
-        .child(render_file_kind_detail(&file.kind))
+        .child(render_file_kind_detail(&file.kind, palette))
 }
 
-fn render_file_identity(file_name: SharedString, size_text: String) -> Div {
+fn render_file_identity(
+    file_name: SharedString,
+    size_text: String,
+    palette: &'static ThemePalette,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -304,7 +315,7 @@ fn render_file_identity(file_name: SharedString, size_text: String) -> Div {
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .truncate()
                 .child(file_name),
         )
@@ -314,15 +325,15 @@ fn render_file_identity(file_name: SharedString, size_text: String) -> Div {
                 .py_0p5()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_card())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_card)
                 .text_xs()
-                .text_color(theme::text_secondary())
+                .text_color(palette.text_secondary)
                 .child(size_text),
         )
 }
 
-fn render_file_actions(cx: &mut Context<'_, MalakaApp>) -> Div {
+fn render_file_actions(palette: &'static ThemePalette, cx: &mut Context<'_, MalakaApp>) -> Div {
     div()
         .flex()
         .items_center()
@@ -334,15 +345,15 @@ fn render_file_actions(cx: &mut Context<'_, MalakaApp>) -> Div {
                 .py_1()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_interactive())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_interactive)
                 .text_xs()
-                .text_color(theme::text_secondary())
+                .text_color(palette.text_secondary)
                 .cursor_pointer()
-                .hover(|style| {
+                .hover(move |style| {
                     style
-                        .bg(theme::bg_interactive_hover())
-                        .text_color(theme::text_primary())
+                        .bg(palette.bg_interactive_hover)
+                        .text_color(palette.text_primary)
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_file_picker(window, cx);
@@ -356,15 +367,15 @@ fn render_file_actions(cx: &mut Context<'_, MalakaApp>) -> Div {
                 .py_1()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_card())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_card)
                 .text_xs()
-                .text_color(theme::text_muted())
+                .text_color(palette.text_muted)
                 .cursor_pointer()
-                .hover(|style| {
+                .hover(move |style| {
                     style
-                        .bg(theme::bg_interactive())
-                        .text_color(theme::text_primary())
+                        .bg(palette.bg_interactive_hover)
+                        .text_color(palette.text_primary)
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.reset_to_idle(window, cx);
@@ -373,14 +384,14 @@ fn render_file_actions(cx: &mut Context<'_, MalakaApp>) -> Div {
         )
 }
 
-fn render_locked_file_summary(file: &SelectedFileInfo) -> Div {
+fn render_locked_file_summary(file: &SelectedFileInfo, palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
         .p_4()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::border_hairline())
-        .bg(theme::bg_inset())
+        .border_color(palette.border_hairline)
+        .bg(palette.bg_inset)
         .flex()
         .items_center()
         .justify_between()
@@ -389,7 +400,7 @@ fn render_locked_file_summary(file: &SelectedFileInfo) -> Div {
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .truncate()
                 .child(file.file_name.clone()),
         )
@@ -399,27 +410,27 @@ fn render_locked_file_summary(file: &SelectedFileInfo) -> Div {
                 .py_0p5()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_card())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_card)
                 .text_xs()
-                .text_color(theme::text_secondary())
+                .text_color(palette.text_secondary)
                 .child(format_bytes(file.size_bytes)),
         )
 }
 
-fn render_file_kind_detail(kind: &SelectedFileKind) -> Div {
+fn render_file_kind_detail(kind: &SelectedFileKind, palette: &'static ThemePalette) -> Div {
     match kind {
         SelectedFileKind::PlainForEncrypt { predicted_output } => {
-            render_encrypt_output_preview(predicted_output)
+            render_encrypt_output_preview(predicted_output, palette)
         }
         SelectedFileKind::MlkForDecrypt { header, key_type } => {
-            render_decrypt_key_badge(header, *key_type)
+            render_decrypt_key_badge(header, *key_type, palette)
         }
-        SelectedFileKind::InvalidForDecrypt { reason } => render_invalid_mlk_badge(reason),
+        SelectedFileKind::InvalidForDecrypt { reason } => render_invalid_mlk_badge(reason, palette),
     }
 }
 
-fn render_encrypt_output_preview(predicted_output: &Path) -> Div {
+fn render_encrypt_output_preview(predicted_output: &Path, palette: &'static ThemePalette) -> Div {
     let out_name = predicted_output.file_name().map_or_else(
         || predicted_output.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -427,7 +438,7 @@ fn render_encrypt_output_preview(predicted_output: &Path) -> Div {
     div()
         .pt_2()
         .border_t_1()
-        .border_color(theme::border_hairline())
+        .border_color(palette.border_hairline)
         .flex()
         .items_center()
         .justify_between()
@@ -435,7 +446,7 @@ fn render_encrypt_output_preview(predicted_output: &Path) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(theme::text_muted())
+                .text_color(palette.text_muted)
                 .child("Predicted output"),
         )
         .child(
@@ -444,32 +455,36 @@ fn render_encrypt_output_preview(predicted_output: &Path) -> Div {
                 .py_1()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::accent_blue())
-                .bg(theme::accent_blue_muted())
+                .border_color(palette.accent_blue)
+                .bg(palette.accent_blue_muted)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child(out_name),
         )
 }
 
-fn render_decrypt_key_badge(header: &HeaderInfo, key_type: KeyTypeBadge) -> Div {
+fn render_decrypt_key_badge(
+    header: &HeaderInfo,
+    key_type: KeyTypeBadge,
+    palette: &'static ThemePalette,
+) -> Div {
     let (pill_text, pill_fill, suffix) = match key_type {
         KeyTypeBadge::Passphrase => (
-            theme::semantic_emerald(),
-            theme::semantic_emerald_muted(),
+            palette.semantic_emerald,
+            palette.semantic_emerald_muted,
             None,
         ),
         KeyTypeBadge::Pin | KeyTypeBadge::Fido2Usb => (
-            theme::semantic_amber(),
-            theme::semantic_amber_muted(),
+            palette.semantic_amber,
+            palette.semantic_amber_muted,
             Some("Release 2"),
         ),
     };
     div()
         .pt_2()
         .border_t_1()
-        .border_color(theme::border_hairline())
+        .border_color(palette.border_hairline)
         .flex()
         .items_center()
         .justify_between()
@@ -482,7 +497,7 @@ fn render_decrypt_key_badge(header: &HeaderInfo, key_type: KeyTypeBadge) -> Div 
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::text_muted())
+                        .text_color(palette.text_muted)
                         .child("Key Type"),
                 )
                 .child(
@@ -505,10 +520,10 @@ fn render_decrypt_key_badge(header: &HeaderInfo, key_type: KeyTypeBadge) -> Div 
                             .py_0p5()
                             .rounded(theme::RADIUS_MAX)
                             .border_1()
-                            .border_color(theme::border_hairline())
-                            .bg(theme::bg_card())
+                            .border_color(palette.border_hairline)
+                            .bg(palette.bg_card)
                             .text_xs()
-                            .text_color(theme::text_secondary())
+                            .text_color(palette.text_secondary)
                             .child(tag),
                     )
                 }),
@@ -516,7 +531,7 @@ fn render_decrypt_key_badge(header: &HeaderInfo, key_type: KeyTypeBadge) -> Div 
         .child(
             div()
                 .text_xs()
-                .text_color(theme::text_muted())
+                .text_color(palette.text_muted)
                 .child(format!(
                     "v{} · {} · {}",
                     header.version, header.kdf_id, header.cipher_id
@@ -524,11 +539,11 @@ fn render_decrypt_key_badge(header: &HeaderInfo, key_type: KeyTypeBadge) -> Div 
         )
 }
 
-fn render_invalid_mlk_badge(reason: &str) -> Div {
+fn render_invalid_mlk_badge(reason: &str, palette: &'static ThemePalette) -> Div {
     div()
         .pt_2()
         .border_t_1()
-        .border_color(theme::border_hairline())
+        .border_color(palette.border_hairline)
         .flex()
         .items_center()
         .justify_between()
@@ -539,34 +554,34 @@ fn render_invalid_mlk_badge(reason: &str) -> Div {
                 .py_0p5()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::semantic_rose())
-                .bg(theme::semantic_rose_muted())
+                .border_color(palette.semantic_rose)
+                .bg(palette.semantic_rose_muted)
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::semantic_rose())
+                .text_color(palette.semantic_rose)
                 .child("Invalid .mlk"),
         )
         .child(
             div()
                 .flex_1()
                 .text_xs()
-                .text_color(theme::semantic_rose())
+                .text_color(palette.semantic_rose)
                 .truncate()
                 .child(reason.to_owned()),
         )
 }
 
 /// Renders a crisp Rose inline validation/operation error banner.
-pub(crate) fn render_error_banner(message: &str) -> Div {
+pub(crate) fn render_error_banner(message: &str, palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
         .px_3p5()
         .py_2p5()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::semantic_rose())
-        .bg(theme::semantic_rose_muted())
+        .border_color(palette.semantic_rose)
+        .bg(palette.semantic_rose_muted)
         .text_xs()
-        .text_color(theme::text_primary())
+        .text_color(palette.text_primary)
         .child(message.to_owned())
 }

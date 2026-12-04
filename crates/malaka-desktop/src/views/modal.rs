@@ -6,20 +6,21 @@ use gpui::{Context, Div, FocusHandle, FontWeight, MouseButton, Stateful, div, pr
 
 use crate::app::MalakaApp;
 use crate::state::{ORIGINAL_UNTOUCHED_REMINDER, OperationMode};
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 /// Renders the full-window completion modal requiring explicit **OK** or `Enter` dismissal.
 pub(crate) fn render_completion_modal(
     mode: OperationMode,
     output_path: &Path,
     ok_focus: &FocusHandle,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Stateful<Div> {
     div()
         .id("completion-modal-backdrop")
         .absolute()
         .inset_0()
-        .bg(theme::modal_backdrop())
+        .bg(palette.modal_backdrop)
         .flex()
         .items_center()
         .justify_center()
@@ -36,19 +37,19 @@ pub(crate) fn render_completion_modal(
                 .p_6()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_strong())
-                .bg(theme::bg_card())
+                .border_color(palette.border_strong)
+                .bg(palette.bg_card)
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(render_modal_header(mode))
-                .child(render_output_path_box(output_path))
-                .child(render_untouched_notice())
-                .child(render_ok_button(ok_focus, cx)),
+                .child(render_modal_header(mode, palette))
+                .child(render_output_path_box(output_path, palette))
+                .child(render_untouched_notice(palette))
+                .child(render_ok_button(ok_focus, palette, cx)),
         )
 }
 
-fn render_modal_header(mode: OperationMode) -> Div {
+fn render_modal_header(mode: OperationMode, palette: &'static ThemePalette) -> Div {
     let (badge, headline) = match mode {
         OperationMode::Encrypt => ("Encrypted", "File locked successfully"),
         OperationMode::Decrypt => ("Decrypted", "File unlocked successfully"),
@@ -63,23 +64,23 @@ fn render_modal_header(mode: OperationMode) -> Div {
                 .py_0p5()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::semantic_emerald())
-                .bg(theme::semantic_emerald_muted())
+                .border_color(palette.semantic_emerald)
+                .bg(palette.semantic_emerald_muted)
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::semantic_emerald())
+                .text_color(palette.semantic_emerald)
                 .child(badge),
         )
         .child(
             div()
                 .text_base()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child(headline),
         )
 }
 
-fn render_output_path_box(output_path: &Path) -> Div {
+fn render_output_path_box(output_path: &Path, palette: &'static ThemePalette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -87,7 +88,7 @@ fn render_output_path_box(output_path: &Path) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(theme::text_muted())
+                .text_color(palette.text_muted)
                 .child("Output file"),
         )
         .child(
@@ -95,49 +96,53 @@ fn render_output_path_box(output_path: &Path) -> Div {
                 .p_3()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::border_hairline())
-                .bg(theme::bg_inset())
+                .border_color(palette.border_hairline)
+                .bg(palette.bg_inset)
                 .text_xs()
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child(output_path.display().to_string()),
         )
 }
 
-fn render_untouched_notice() -> Div {
+fn render_untouched_notice(palette: &'static ThemePalette) -> Div {
     div()
         .p_3()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::border_hairline())
-        .bg(theme::bg_inset())
+        .border_color(palette.border_hairline)
+        .bg(palette.bg_inset)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_secondary())
+        .text_color(palette.text_secondary)
         .child(ORIGINAL_UNTOUCHED_REMINDER)
 }
 
-fn render_ok_button(ok_focus: &FocusHandle, cx: &mut Context<'_, MalakaApp>) -> Stateful<Div> {
+fn render_ok_button(
+    ok_focus: &FocusHandle,
+    palette: &'static ThemePalette,
+    cx: &mut Context<'_, MalakaApp>,
+) -> Stateful<Div> {
     div()
         .id("completion-ok-btn")
         .track_focus(ok_focus)
-        .focus_visible(|style| style.border_color(theme::text_primary()))
+        .focus_visible(move |style| style.border_color(palette.text_primary))
         .w_full()
         .h(px(40.0))
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::accent_blue())
-        .bg(theme::accent_blue())
+        .border_color(palette.accent_blue)
+        .bg(palette.accent_blue)
         .flex()
         .items_center()
         .justify_center()
         .text_sm()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::text_on_accent())
+        .text_color(palette.text_on_accent)
         .cursor_pointer()
-        .hover(|style| {
+        .hover(move |style| {
             style
-                .bg(theme::accent_blue_hover())
-                .border_color(theme::accent_blue_hover())
+                .bg(palette.accent_blue_hover)
+                .border_color(palette.accent_blue_hover)
         })
         .on_click(cx.listener(|this, _, window, cx| {
             this.dismiss_modal(window, cx);

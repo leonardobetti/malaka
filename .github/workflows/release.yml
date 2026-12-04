@@ -42,7 +42,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -155,9 +155,16 @@ jobs:
           VERSION="${TAG#v}"
           cargo build --release --locked -p malaka-desktop --target "${{ matrix.target }}"
           APP_DIR="stage/Malaka.app"
-          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" release-dist
+          ICONSET="stage/Malaka.iconset"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" "${ICONSET}" release-dist
           cp "target/${{ matrix.target }}/release/malaka-desktop" "${APP_DIR}/Contents/MacOS/malaka-desktop"
           chmod 0755 "${APP_DIR}/Contents/MacOS/malaka-desktop"
+          for sz in 16 32 128 256 512; do
+            sips -z "${sz}" "${sz}" assets/icons/malaka-1024.png --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+            dbl=$((sz * 2))
+            sips -z "${dbl}" "${dbl}" assets/icons/malaka-1024.png --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "${ICONSET}" -o "${APP_DIR}/Contents/Resources/Malaka.icns"
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -167,6 +174,8 @@ jobs:
             <string>en</string>
             <key>CFBundleExecutable</key>
             <string>malaka-desktop</string>
+            <key>CFBundleIconFile</key>
+            <string>Malaka</string>
             <key>CFBundleIdentifier</key>
             <string>io.github.leonardobetti.malaka</string>
             <key>CFBundleInfoDictionaryVersion</key>
@@ -196,6 +205,7 @@ jobs:
           cargo build --release --locked -p malaka-desktop --target ${{ matrix.target }}
           New-Item -ItemType Directory -Force -Path release-dist, stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/malaka-desktop.exe" "stage/malaka-desktop.exe"
+          Copy-Item "assets/icons/malaka.ico" "stage/malaka.ico"
           Copy-Item "LICENSE" "stage/LICENSE"
           Compress-Archive -Path "stage/*" -DestinationPath "release-dist/malaka-desktop-$tag-${{ matrix.target }}.zip"
 

@@ -8,7 +8,7 @@ use crate::state::{
     AppState, FlowPhase, KeyTypeBadge, OperationMode, SelectedFileInfo, SelectedFileKind,
     StrengthSummary,
 };
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 use crate::views::dropzone::render_error_banner;
 
 /// Renders the passphrase section when a file is in [`FlowPhase::Ready`].
@@ -18,6 +18,7 @@ pub(crate) fn render_passphrase_section(
     passphrase_input: &Entity<PassphraseInput>,
     confirm_input: &Entity<PassphraseInput>,
     submit_focus: &FocusHandle,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
     let mut container = div().flex().flex_col().gap_4();
@@ -30,10 +31,10 @@ pub(crate) fn render_passphrase_section(
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(field_label("Passphrase"))
+                        .child(field_label("Passphrase", palette))
                         .child(passphrase_input.clone()),
                 )
-                .child(render_strength_meter(&state.strength))
+                .child(render_strength_meter(&state.strength, palette))
                 .child(
                     div()
                         .flex()
@@ -44,7 +45,7 @@ pub(crate) fn render_passphrase_section(
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(field_label("Confirm Passphrase"))
+                                .child(field_label("Confirm Passphrase", palette))
                                 .when(
                                     state.has_confirm_passphrase && !state.passphrases_match,
                                     |row| {
@@ -52,7 +53,7 @@ pub(crate) fn render_passphrase_section(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::semantic_rose())
+                                                .text_color(palette.semantic_rose)
                                                 .child("Passphrases do not match"),
                                         )
                                     },
@@ -66,7 +67,7 @@ pub(crate) fn render_passphrase_section(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::semantic_emerald())
+                                                .text_color(palette.semantic_emerald)
                                                 .child("Match"),
                                         )
                                     },
@@ -77,14 +78,15 @@ pub(crate) fn render_passphrase_section(
         }
         (OperationMode::Decrypt, SelectedFileKind::MlkForDecrypt { key_type, .. }) => {
             if let Some(notice) = key_type.unsupported_notice() {
-                container = container.child(render_unsupported_key_notice(*key_type, notice));
+                container =
+                    container.child(render_unsupported_key_notice(*key_type, notice, palette));
             } else {
                 container = container.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1p5()
-                        .child(field_label("Passphrase"))
+                        .child(field_label("Passphrase", palette))
                         .child(passphrase_input.clone()),
                 );
             }
@@ -96,10 +98,10 @@ pub(crate) fn render_passphrase_section(
                     .py_2p5()
                     .rounded(theme::RADIUS_MAX)
                     .border_1()
-                    .border_color(theme::border_hairline())
-                    .bg(theme::bg_inset())
+                    .border_color(palette.border_hairline)
+                    .bg(palette.bg_inset)
                     .text_xs()
-                    .text_color(theme::text_secondary())
+                    .text_color(palette.text_secondary)
                     .child(
                         "Select a valid .mlk container to unlock, or switch to Encrypt mode above.",
                     ),
@@ -110,35 +112,35 @@ pub(crate) fn render_passphrase_section(
 
     if matches!(state.phase, FlowPhase::Ready(_)) {
         if let Some(err) = state.inline_error.as_deref() {
-            container = container.child(render_error_banner(err));
+            container = container.child(render_error_banner(err, palette));
         }
     }
 
-    container.child(render_submit_row(state, submit_focus, cx))
+    container.child(render_submit_row(state, submit_focus, palette, cx))
 }
 
-fn field_label(text: &'static str) -> Div {
+fn field_label(text: &'static str, palette: &'static ThemePalette) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::text_secondary())
+        .text_color(palette.text_secondary)
         .child(text)
 }
 
-fn render_strength_meter(strength: &StrengthSummary) -> Div {
+fn render_strength_meter(strength: &StrengthSummary, palette: &'static ThemePalette) -> Div {
     let lit = strength.lit_segments();
     let active_color = match strength.score {
-        0 | 1 => theme::semantic_rose(),
-        2 => theme::semantic_amber(),
-        3 => theme::accent_blue(),
-        _ => theme::semantic_emerald(),
+        0 | 1 => palette.semantic_rose,
+        2 => palette.semantic_amber,
+        3 => palette.accent_blue,
+        _ => palette.semantic_emerald,
     };
 
     let segments = (1..=4_u8).map(|idx| {
         let color = if strength.has_input && idx <= lit {
             active_color
         } else {
-            theme::border_hairline()
+            palette.border_hairline
         };
         div().flex_1().h(px(5.0)).rounded(px(2.0)).bg(color)
     });
@@ -156,15 +158,15 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
     let right_color = if strength.has_input {
         active_color
     } else {
-        theme::text_muted()
+        palette.text_muted
     };
 
     let mut wrapper = div()
         .p_3()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::border_hairline())
-        .bg(theme::bg_inset())
+        .border_color(palette.border_hairline)
+        .bg(palette.bg_inset)
         .flex()
         .flex_col()
         .gap_2()
@@ -178,7 +180,7 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
+                        .text_color(palette.text_secondary)
                         .child("Passphrase Strength"),
                 )
                 .child(
@@ -212,10 +214,10 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
                 .py_2()
                 .rounded(theme::RADIUS_MAX)
                 .border_1()
-                .border_color(theme::semantic_amber())
-                .bg(theme::semantic_amber_muted())
+                .border_color(palette.semantic_amber)
+                .bg(palette.semantic_amber_muted)
                 .text_xs()
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child(body),
         );
     } else if strength.has_input {
@@ -223,7 +225,7 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
             wrapper = wrapper.child(
                 div()
                     .text_xs()
-                    .text_color(theme::text_muted())
+                    .text_color(palette.text_muted)
                     .child(first.clone()),
             );
         }
@@ -232,13 +234,17 @@ fn render_strength_meter(strength: &StrengthSummary) -> Div {
     wrapper
 }
 
-fn render_unsupported_key_notice(key_type: KeyTypeBadge, notice: &'static str) -> Div {
+fn render_unsupported_key_notice(
+    key_type: KeyTypeBadge,
+    notice: &'static str,
+    palette: &'static ThemePalette,
+) -> Div {
     div()
         .p_3p5()
         .rounded(theme::RADIUS_MAX)
         .border_1()
-        .border_color(theme::semantic_amber())
-        .bg(theme::semantic_amber_muted())
+        .border_color(palette.semantic_amber)
+        .bg(palette.semantic_amber_muted)
         .flex()
         .flex_col()
         .gap_1()
@@ -246,13 +252,13 @@ fn render_unsupported_key_notice(key_type: KeyTypeBadge, notice: &'static str) -
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::semantic_amber())
+                .text_color(palette.semantic_amber)
                 .child(format!("{key_type} unlock requires Release 2")),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(theme::text_primary())
+                .text_color(palette.text_primary)
                 .child(notice),
         )
 }
@@ -260,6 +266,7 @@ fn render_unsupported_key_notice(key_type: KeyTypeBadge, notice: &'static str) -
 fn render_submit_row(
     state: &AppState,
     submit_focus: &FocusHandle,
+    palette: &'static ThemePalette,
     cx: &mut Context<'_, MalakaApp>,
 ) -> Div {
     let enabled = state.can_submit();
@@ -268,7 +275,7 @@ fn render_submit_row(
     let mut button = div()
         .id("primary-submit-btn")
         .track_focus(submit_focus)
-        .focus_visible(|style| style.border_color(theme::text_primary()))
+        .focus_visible(move |style| style.border_color(palette.text_primary))
         .w_full()
         .h(px(42.0))
         .rounded(theme::RADIUS_MAX)
@@ -282,23 +289,23 @@ fn render_submit_row(
 
     if enabled {
         button = button
-            .border_color(theme::accent_blue())
-            .bg(theme::accent_blue())
-            .text_color(theme::text_on_accent())
+            .border_color(palette.accent_blue)
+            .bg(palette.accent_blue)
+            .text_color(palette.text_on_accent)
             .cursor_pointer()
-            .hover(|style| {
+            .hover(move |style| {
                 style
-                    .bg(theme::accent_blue_hover())
-                    .border_color(theme::accent_blue_hover())
+                    .bg(palette.accent_blue_hover)
+                    .border_color(palette.accent_blue_hover)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.submit(window, cx);
             }));
     } else {
         button = button
-            .border_color(theme::border_hairline())
-            .bg(theme::bg_interactive())
-            .text_color(theme::text_muted());
+            .border_color(palette.border_hairline)
+            .bg(palette.bg_interactive)
+            .text_color(palette.text_muted);
     }
 
     div().flex().flex_col().gap_2().child(button).child(
@@ -307,7 +314,7 @@ fn render_submit_row(
             .items_center()
             .justify_between()
             .text_xs()
-            .text_color(theme::text_muted())
+            .text_color(palette.text_muted)
             .child("Tab to move focus · Enter to submit")
             .child("Esc to clear"),
     )

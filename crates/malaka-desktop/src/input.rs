@@ -12,7 +12,7 @@ use gpui::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::theme;
+use crate::theme::{self, ThemePalette};
 
 /// GPUI key context for passphrase input controls.
 pub(crate) const PASSPHRASE_INPUT_CONTEXT: &str = "MalakaPassphraseInput";
@@ -549,13 +549,14 @@ impl EntityInputHandler for PassphraseInput {
 
 impl Render for PassphraseInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_appearance(window.appearance());
         let is_focused = self.focus_handle.is_focused(window);
         let border_color = if self.validation == FieldValidation::Invalid {
-            theme::semantic_rose()
+            palette.semantic_rose
         } else if is_focused {
-            theme::accent_blue()
+            palette.accent_blue
         } else {
-            theme::border_hairline()
+            palette.border_hairline
         };
 
         div()
@@ -586,18 +587,23 @@ impl Render for PassphraseInput {
             .rounded(theme::RADIUS_MAX)
             .border_1()
             .border_color(border_color)
-            .bg(theme::bg_interactive())
+            .bg(palette.bg_interactive)
             .flex()
             .items_center()
             .gap_2()
             .cursor(CursorStyle::IBeam)
-            .child(self.render_text_canvas(window, cx))
-            .child(self.render_mask_toggle(cx))
+            .child(self.render_text_canvas(window, palette, cx))
+            .child(self.render_mask_toggle(palette, cx))
     }
 }
 
 impl PassphraseInput {
-    fn render_text_canvas(&self, window: &Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_text_canvas(
+        &self,
+        window: &Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let view = cx.entity();
         let view_for_paint = view.clone();
@@ -619,10 +625,10 @@ impl PassphraseInput {
                     let font = window.text_style().font();
                     let line_height = window.line_height();
                     let (text_to_shape, text_color) = match display_text.as_deref() {
-                        None => (placeholder.clone(), gpui::rgb_to_hsla(theme::text_muted())),
+                        None => (placeholder.clone(), gpui::rgb_to_hsla(palette.text_muted)),
                         Some(text) => (
                             SharedString::from(text.to_owned()),
-                            gpui::rgb_to_hsla(theme::text_primary()),
+                            gpui::rgb_to_hsla(palette.text_primary),
                         ),
                     };
                     let run = TextRun {
@@ -672,6 +678,7 @@ impl PassphraseInput {
                             &shaped,
                             sel_start_display,
                             sel_end_display,
+                            palette,
                             window,
                         );
                     }
@@ -693,7 +700,7 @@ impl PassphraseInput {
                             size(px(1.5), (line_height - px(4.0)).max(px(14.0))),
                         );
                         window.paint_quad(
-                            PaintQuad::new(caret_bounds).background(theme::accent_blue()),
+                            PaintQuad::new(caret_bounds).background(palette.accent_blue),
                         );
                     }
                 },
@@ -702,22 +709,26 @@ impl PassphraseInput {
         )
     }
 
-    fn render_mask_toggle(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_mask_toggle(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
         div()
             .id(self.toggle_id.clone())
             .px_2()
             .py_1()
             .rounded(theme::RADIUS_MAX)
             .border_1()
-            .border_color(theme::border_hairline())
-            .bg(theme::bg_card())
+            .border_color(palette.border_hairline)
+            .bg(palette.bg_card)
             .text_xs()
-            .text_color(theme::text_secondary())
+            .text_color(palette.text_secondary)
             .cursor_pointer()
-            .hover(|style| {
+            .hover(move |style| {
                 style
-                    .bg(theme::bg_interactive_hover())
-                    .text_color(theme::text_primary())
+                    .bg(palette.bg_interactive_hover)
+                    .text_color(palette.text_primary)
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -730,6 +741,10 @@ impl PassphraseInput {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "selection painting forwards geometry, byte offsets, palette, and window directly"
+)]
 fn paint_selection(
     bounds: Bounds<Pixels>,
     shifted_origin: Point<Pixels>,
@@ -737,6 +752,7 @@ fn paint_selection(
     shaped: &ShapedLine,
     start_display: usize,
     end_display: usize,
+    palette: &'static ThemePalette,
     window: &mut Window,
 ) {
     let start_x = caret_x_for_byte(shaped, start_display, line_height);
@@ -749,7 +765,7 @@ fn paint_selection(
                 point(left, shifted_origin.y),
                 size(right - left, line_height),
             ))
-            .background(theme::selection_blue()),
+            .background(palette.selection_blue),
         );
     }
 }
