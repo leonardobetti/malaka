@@ -12,24 +12,24 @@ class MalakaCli < Formula
   on_macos do
     on_arm do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # Update from release SHA256SUMS.txt
+      sha256 "c3aaa676f920d78ac6acafec880fc0642b2ba663e9525c09bd7d6ca4dcd67c04"
     end
 
     on_intel do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # Update from release SHA256SUMS.txt
+      sha256 "6e6742e54f22e22036703c19eac9c0ef43b791c3ffb1b6d391820042143a8ab3"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # Update from release SHA256SUMS.txt
+      sha256 "e4978ccdae4132d42d6d840d43ea01769f89f57cac7e252c850bce450e2643d4"
     end
 
     on_intel do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000" # Update from release SHA256SUMS.txt
+      sha256 "0e6423b89888099fb5200283b46e7accec7fefd2c7698799df0d82b1a78d49b8"
     end
   end
 

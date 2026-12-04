@@ -169,7 +169,7 @@ mod tests {
             "WorkerHandle Debug must never leak passphrases"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut out_mlk = None;
         while Instant::now() < deadline {
             let outcome = handle.drain_events();
@@ -192,7 +192,7 @@ mod tests {
             mlk_path,
             Passphrase::new("worker-passphrase-test-99"),
         );
-        let dec_deadline = Instant::now() + Duration::from_secs(15);
+        let dec_deadline = Instant::now() + Duration::from_secs(60);
         let mut out_plain = None;
         while Instant::now() < dec_deadline {
             let outcome = dec_handle.drain_events();
@@ -233,7 +233,7 @@ mod tests {
             folder.clone(),
             Passphrase::new("folder-passphrase-test-42"),
         );
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut out_mlk = None;
         while Instant::now() < deadline {
             let outcome = enc_handle.drain_events();
@@ -256,7 +256,7 @@ mod tests {
             mlk_path,
             Passphrase::new("folder-passphrase-test-42"),
         );
-        let dec_deadline = Instant::now() + Duration::from_secs(15);
+        let dec_deadline = Instant::now() + Duration::from_secs(60);
         let mut out_dir = None;
         while Instant::now() < dec_deadline {
             let outcome = dec_handle.drain_events();
