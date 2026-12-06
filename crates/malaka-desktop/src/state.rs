@@ -61,6 +61,15 @@ impl OperationMode {
             Self::Decrypt => "Unlock File",
         }
     }
+
+    /// Confirm-button label shown inside the native OS file or folder picker dialog.
+    #[must_use]
+    pub const fn picker_prompt(self, target: TargetKind) -> &'static str {
+        match (self, target) {
+            (Self::Decrypt, TargetKind::File) => "Select .mlk",
+            (Self::Encrypt, TargetKind::File) | (_, TargetKind::Directory) => "Select",
+        }
+    }
 }
 
 /// Detected authentication key type badge shown in Decrypt mode.
@@ -1203,6 +1212,31 @@ mod tests {
 
         state.dismiss_completion_modal();
         assert_eq!(state.phase, FlowPhase::Idle);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_prompt_matches_mode_and_target() {
+        let dir = test_dir("picker_prompt");
+        let plain = write_sample_file(&dir, "plain.txt", b"hello");
+        let mlk = write_header_only_mlk(&dir, "vault.mlk", AuthMode::Passphrase);
+
+        let mut state = AppState::new();
+        assert_eq!(state.mode.picker_prompt(TargetKind::File), "Select");
+        assert_eq!(state.mode.picker_prompt(TargetKind::Directory), "Select");
+
+        state.set_mode(OperationMode::Decrypt);
+        assert_eq!(state.mode.picker_prompt(TargetKind::File), "Select .mlk");
+        assert_eq!(state.mode.picker_prompt(TargetKind::Directory), "Select");
+
+        state.select_file(&plain);
+        assert_eq!(state.mode, OperationMode::Encrypt);
+        assert_eq!(state.mode.picker_prompt(TargetKind::File), "Select");
+
+        state.select_file(&mlk);
+        assert_eq!(state.mode, OperationMode::Decrypt);
+        assert_eq!(state.mode.picker_prompt(TargetKind::File), "Select .mlk");
 
         let _ = fs::remove_dir_all(&dir);
     }
