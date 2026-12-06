@@ -41,16 +41,22 @@ Read the wire layout in [SPEC.md](SPEC.md) and the threat model in [SECURITY.md]
 
 ### Installer script
 
-Install `malaka-cli` on Linux or macOS with SHA-256 checksum verification against the GitHub release manifest:
+Install `malaka-cli` on Linux or macOS with an interactive pre-install summary, `/dev/tty` confirmation, and SHA-256 checksum verification against the GitHub release manifest:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh
 ```
 
-Install a tagged beta build along with `malaka-desktop`:
+Or run via `bash -c`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.1 --with-desktop
+bash -c "$(curl -sLo- https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh)"
+```
+
+Skip the interactive confirmation prompt (`--yes`) or install a specific release alongside `malaka-desktop`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --yes --version v0.1.0-beta.2 --with-desktop
 ```
 
 By default, binaries install to `$MALAKA_INSTALL_DIR` or `~/.local/bin`.
