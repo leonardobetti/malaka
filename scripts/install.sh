@@ -380,14 +380,13 @@ verify_checksum() {
 }
 
 format_hash_preview() {
-    h="$1"
-    if [ "${#h}" -ge 20 ]; then
-        first="$(printf '%.12s' "$h")"
-        last="${h#"${h%????????????}"}"
-        printf '%s...%s' "$first" "$last"
-    else
-        printf '%s' "$h"
-    fi
+    awk -v h="$1" 'BEGIN {
+        if (length(h) >= 24) {
+            printf "%s...%s", substr(h, 1, 12), substr(h, length(h) - 11)
+        } else {
+            printf "%s", h
+        }
+    }'
 }
 
 format_file_size() {
@@ -566,11 +565,16 @@ confirm_installation() {
         die "No interactive terminal (/dev/tty) available to confirm installation. Re-run with --yes (-y) for unattended installs."
     fi
 
+    prompt_pkg="malaka-cli ${TAG}"
+    if [ -n "${DESKTOP_ASSET}" ]; then
+        prompt_pkg="malaka-cli + malaka-desktop ${TAG}"
+    fi
+
     attempts=0
     while :; do
-        printf '  %s?%s %sProceed with malaka-cli %s installation?%s %s[Y/n]%s ' \
+        printf '  %s?%s %sProceed with %s installation?%s %s[Y/n]%s ' \
             "${C_CYAN}${C_BOLD}" "${C_RESET}" \
-            "${C_WHITE}${C_BOLD}" "${TAG}" "${C_RESET}" \
+            "${C_WHITE}${C_BOLD}" "${prompt_pkg}" "${C_RESET}" \
             "${C_MUTED}" "${C_RESET}" >/dev/tty
         if ! IFS= read -r reply </dev/tty; then
             printf '\n\n  %s%s Installation cancelled (EOF). No files were modified.%s\n' \
