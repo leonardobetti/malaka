@@ -4,7 +4,7 @@ Malaka encrypts, decrypts, and inspects individual files into portable `.mlk` co
 
 ## Beta status
 
-Malaka is at version `v0.1.0-beta.1`. This is an early pre-release beta for testing, inspection, and feedback. Keep verified plaintext copies of irreplaceable data while beta releases are active.
+Malaka is at version `v0.1.0-beta.2`. This is an early pre-release beta for testing, inspection, and feedback. Keep verified plaintext copies of irreplaceable data while beta releases are active.
 
 ## Demo
 
@@ -41,16 +41,28 @@ Read the wire layout in [SPEC.md](SPEC.md) and the threat model in [SECURITY.md]
 
 ### Installer script
 
-Install `malaka-cli` on Linux or macOS with SHA-256 checksum verification against the GitHub release manifest:
+Install the latest `malaka-cli` release on Linux or macOS with an interactive pre-install summary, `/dev/tty` `[Y/n]` confirmation, and SHA-256 checksum verification:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh
 ```
 
-Install a tagged beta build along with `malaka-desktop`:
+Or run via `bash -c`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.1 --with-desktop
+bash -c "$(curl -sLo- https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh)"
+```
+
+Install a pinned release alongside `malaka-desktop` (interactive `[Y/n]` confirmation):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.2 --with-desktop
+```
+
+For unattended / CI environments without a prompt, add `--yes` (`-y`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --yes --version v0.1.0-beta.2 --with-desktop
 ```
 
 By default, binaries install to `$MALAKA_INSTALL_DIR` or `~/.local/bin`.
@@ -73,16 +85,16 @@ brew install --HEAD https://raw.githubusercontent.com/leonardobetti/malaka/main/
 
 Pre-built desktop archives are attached to each GitHub Release alongside `SHA256SUMS.txt`:
 
-- Linux x86_64 AppImage is `Malaka-v0.1.0-beta.1-x86_64.AppImage`.
-- macOS Apple Silicon and Intel bundles are `Malaka-v0.1.0-beta.1-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.1.0-beta.1-x86_64-apple-darwin.app.tar.gz`.
-- Windows x86_64 bundle is `Malaka-v0.1.0-beta.1-x86_64-pc-windows-msvc.zip`.
+- Linux x86_64 AppImage is `Malaka-v0.1.0-beta.2-x86_64.AppImage`.
+- macOS Apple Silicon and Intel bundles are `Malaka-v0.1.0-beta.2-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.1.0-beta.2-x86_64-apple-darwin.app.tar.gz`.
+- Windows x86_64 bundle is `malaka-desktop-v0.1.0-beta.2-x86_64-pc-windows-msvc.zip`.
 
 Verify the checksum and run the Linux AppImage directly:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-chmod +x Malaka-v0.1.0-beta.1-x86_64.AppImage
-./Malaka-v0.1.0-beta.1-x86_64.AppImage
+chmod +x Malaka-v0.1.0-beta.2-x86_64.AppImage
+./Malaka-v0.1.0-beta.2-x86_64.AppImage
 ```
 
 ### Build from source with mise

@@ -53,6 +53,10 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
+      - name: Verify CLI installer script
+        if: runner.os != 'Windows'
+        run: ./scripts/test-install.sh
+
   security:
     name: Supply-Chain & Zero-Network Gate
     runs-on: ubuntu-latest
