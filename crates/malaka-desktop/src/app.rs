@@ -12,7 +12,7 @@ use gpui::{
 use crate::input::{
     FieldValidation, PassphraseInput, PassphraseInputEvent, bind_passphrase_input_keys,
 };
-use crate::state::{AppState, FlowPhase, OperationMode};
+use crate::state::{AppState, FlowPhase, OperationMode, TargetKind};
 use crate::theme::{self, ThemePalette};
 use crate::views::dropzone::{ModeToggleState, render_file_section, render_header};
 use crate::views::modal::render_completion_modal;
@@ -148,12 +148,7 @@ impl MalakaApp {
             return;
         }
 
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select a file to encrypt or unlock".into()),
-        });
+        let receiver = cx.prompt_for_paths(path_prompt_options(self.state.mode, TargetKind::File));
 
         self.picker_task = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -176,12 +171,8 @@ impl MalakaApp {
             return;
         }
 
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select a folder to encrypt".into()),
-        });
+        let receiver =
+            cx.prompt_for_paths(path_prompt_options(self.state.mode, TargetKind::Directory));
 
         self.picker_task = Some(cx.spawn_in(window, async move |view, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -549,4 +540,57 @@ pub fn run_app() {
             .expect("open Malaka desktop window");
             cx.activate(true);
         });
+}
+
+pub(crate) fn path_prompt_options(mode: OperationMode, target: TargetKind) -> PathPromptOptions {
+    let (files, directories) = match target {
+        TargetKind::File => (true, false),
+        TargetKind::Directory => (false, true),
+    };
+    PathPromptOptions {
+        files,
+        directories,
+        multiple: false,
+        prompt: Some(mode.picker_prompt(target).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_prompt_options_sets_concise_accept_button_labels() {
+        let encrypt_file = path_prompt_options(OperationMode::Encrypt, TargetKind::File);
+        assert!(encrypt_file.files, "encrypt file picker must allow files");
+        assert!(
+            !encrypt_file.directories,
+            "encrypt file picker must reject directories"
+        );
+        assert!(
+            !encrypt_file.multiple,
+            "encrypt file picker must be single-select"
+        );
+        assert_eq!(encrypt_file.prompt.as_deref(), Some("Select"));
+
+        let decrypt_file = path_prompt_options(OperationMode::Decrypt, TargetKind::File);
+        assert!(decrypt_file.files, "decrypt file picker must allow files");
+        assert!(
+            !decrypt_file.directories,
+            "decrypt file picker must reject directories"
+        );
+        assert!(
+            !decrypt_file.multiple,
+            "decrypt file picker must be single-select"
+        );
+        assert_eq!(decrypt_file.prompt.as_deref(), Some("Select .mlk"));
+
+        for mode in [OperationMode::Encrypt, OperationMode::Decrypt] {
+            let folder = path_prompt_options(mode, TargetKind::Directory);
+            assert!(!folder.files, "folder picker must reject regular files");
+            assert!(folder.directories, "folder picker must allow directories");
+            assert!(!folder.multiple, "folder picker must be single-select");
+            assert_eq!(folder.prompt.as_deref(), Some("Select"));
+        }
+    }
 }

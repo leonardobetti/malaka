@@ -31,9 +31,13 @@ fn run_with_stdin(args: &[&str], stdin_data: Option<&str>) -> Output {
     let mut child = cmd.spawn().expect("spawn malaka binary");
     if let Some(input) = stdin_data {
         let mut stdin = child.stdin.take().expect("open child stdin");
-        stdin
-            .write_all(input.as_bytes())
-            .expect("write passphrase to stdin");
+        if let Err(err) = stdin.write_all(input.as_bytes()) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write passphrase to stdin failed: {err}"
+            );
+        }
     }
 
     child.wait_with_output().expect("wait for malaka binary")
