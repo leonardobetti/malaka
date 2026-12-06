@@ -1,0 +1,47 @@
+# Malaka
+
+> Offline, open-source single-file encryption built in Rust. Lock any file into a standalone `.mlk` file on your computer before uploading to cloud storage or USB drives.
+
+- Website: https://leonardobetti.github.io/malaka/
+- Interactive .mlk Spec Explorer: https://leonardobetti.github.io/malaka/spec
+- Changelog: https://leonardobetti.github.io/malaka/changelog
+- Repository: https://github.com/leonardobetti/malaka
+- Latest release: v0.1.0-beta.2 (https://github.com/leonardobetti/malaka/releases/tag/v0.1.0-beta.2)
+- License: AGPL-3.0-only (https://github.com/leonardobetti/malaka/blob/main/LICENSE)
+- Wire specification: https://github.com/leonardobetti/malaka/blob/main/SPEC.md
+- Threat model: https://github.com/leonardobetti/malaka/blob/main/SECURITY.md
+- Checksums: https://github.com/leonardobetti/malaka/releases/download/v0.1.0-beta.2/SHA256SUMS.txt
+
+## Summary
+
+Malaka is a tool for digital self-defense that encrypts individual files into portable `.mlk` containers without accounts, cloud vaults, FUSE mount drivers, or background daemons. It ships two native Rust interfaces backed by the same `malaka-core` crate:
+
+- **malaka-desktop**: Native GPU-rendered desktop app built with Rust and GPUI (`gpui-ce`) for macOS (Apple Silicon and Intel), Linux (AppImage), and Windows.
+- **malaka-cli**: Terminal interface built with Rust and Ratatui offering full keyboard navigation plus scriptable `lock`, `inspect`, and `unlock` subcommands.
+
+## Cryptographic Design
+
+- **Cipher**: XChaCha20-Poly1305 (256-bit key, 192-bit random nonce, 64 KiB authenticated chunks). Symmetric-only design avoids RSA and elliptic-curve key exchange, retaining an estimated 128-bit post-quantum security margin under Grover's search bound.
+- **Key derivation**: Argon2id v1.3 with 64 MiB RAM, 3 iterations, 4 lanes, and a fresh 16-byte random salt per file.
+- **Metadata protection**: The 56-byte `.mlk` v1 header is bound as AEAD Additional Authenticated Data (AAD). The original filename and extension are encrypted inside Chunk 0 rather than exposed in the outer filename.
+- **Offline enforcement**: CI enforces `deny.toml` to block HTTP/TLS client crates (`reqwest`, `hyper`, `ureq`, `rustls`, `native-tls`). Core and CLI crates use `#![forbid(unsafe_code)]` and wrap secrets in `zeroize::Zeroizing`.
+
+## Threat Boundaries (What Malaka Does Not Do)
+
+- **No key recovery**: Losing the passphrase means the file cannot be decrypted.
+- **Not endpoint protection**: Malaka protects files at rest and in transit, not against malware or keyloggers already running on a compromised host.
+- **Beta status**: Currently `v0.1.0-beta.2`. Keep verified plaintext backups of irreplaceable files.
+- **Original file preserved**: Locking creates a sibling `.mlk` file and leaves the original file on disk until the user removes it.
+
+## Installation
+
+- Desktop binaries (macOS, Linux, Windows): https://github.com/leonardobetti/malaka/releases/tag/v0.1.0-beta.2
+- Shell installer (Linux and macOS): `curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh`
+- Homebrew (`malaka-cli`): `brew install --formula https://raw.githubusercontent.com/leonardobetti/malaka/main/packaging/homebrew/malaka-cli.rb`
+- Build from source: `mise install && mise exec -- cargo build --release --workspace`
+
+## Release 2 Roadmap
+
+- **iOS and Android apps**: Sharing `malaka-core` via UniFFI so desktop-locked files unlock on mobile.
+- **FIDO2 hardware keys**: USB security key unlock via `hmac-secret` (`auth_mode 0x02` reserved in `.mlk` v1 header).
+- **Local device PIN**: Hardware-backed PIN unlock (`auth_mode 0x03` reserved in `.mlk` v1 header).
