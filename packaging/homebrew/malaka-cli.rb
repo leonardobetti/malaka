@@ -1,7 +1,7 @@
 class MalakaCli < Formula
   desc "100% offline .mlk file encryption, decryption, and inspection"
   homepage "https://github.com/leonardobetti/malaka"
-  version "0.1.0-beta.2"
+  version "0.1.0"
   license "AGPL-3.0-only"
 
   head do
@@ -12,24 +12,24 @@ class MalakaCli < Formula
   on_macos do
     on_arm do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "c3aaa676f920d78ac6acafec880fc0642b2ba663e9525c09bd7d6ca4dcd67c04"
+      sha256 "ad061a2624a1bf5645f15e87dfdcc598329b8480c4734e6f4da5295485856788"
     end
 
     on_intel do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "6e6742e54f22e22036703c19eac9c0ef43b791c3ffb1b6d391820042143a8ab3"
+      sha256 "1d08bb026bfb7150b3e6ee630cdd6785bd255acc72b83001d96827e4e4465e4a"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "e4978ccdae4132d42d6d840d43ea01769f89f57cac7e252c850bce450e2643d4"
+      sha256 "dc300571461f43e370ae23e89bdc913a4e9c06684721958d22c68cfad232c4e0"
     end
 
     on_intel do
       url "https://github.com/leonardobetti/malaka/releases/download/v#{version}/malaka-cli-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0e6423b89888099fb5200283b46e7accec7fefd2c7698799df0d82b1a78d49b8"
+      sha256 "73f4b96ea355602b3fd2e92adf48f6335ef3053ce560a4be7519582a559001e3"
     end
   end
 
