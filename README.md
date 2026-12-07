@@ -41,7 +41,7 @@ Read the wire layout in [SPEC.md](SPEC.md) and the threat model in [SECURITY.md]
 
 ### Installer script
 
-Install the latest `malaka-cli` release on Linux or macOS with an interactive pre-install summary, `/dev/tty` `[Y/n]` confirmation, and SHA-256 checksum verification:
+Run the interactive installer on Linux or macOS (`1` CLI and GUI default, `2` CLI only, `3` GUI only, `4` Uninstall, `5` Exit) with `/dev/tty` `[Y/n]` confirmation and SHA-256 checksum verification:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh
@@ -53,19 +53,15 @@ Or run via `bash -c`:
 bash -c "$(curl -sLo- https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh)"
 ```
 
-Install a pinned release alongside `malaka-desktop` (interactive `[Y/n]` confirmation):
+For unattended / CI environments (defaults to CLI + Desktop GUI when `--yes` is passed), or to pre-select `--cli-only`, `--gui-only`, `--uninstall`, or a pinned `--version`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --version v0.1.0-beta.2 --with-desktop
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --yes
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --cli-only --yes
+curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --uninstall --yes
 ```
 
-For unattended / CI environments without a prompt, add `--yes` (`-y`):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/leonardobetti/malaka/main/scripts/install.sh | sh -s -- --yes --version v0.1.0-beta.2 --with-desktop
-```
-
-By default, binaries install to `$MALAKA_INSTALL_DIR` or `~/.local/bin`.
+By default, binaries install to `$MALAKA_INSTALL_DIR` or `~/.local/bin` (and `~/Applications/Malaka.app` on macOS).
 
 ### Homebrew
 

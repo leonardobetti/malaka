@@ -9,12 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Colorful interactive shell installer (`scripts/install.sh`) featuring a Truecolor/16-color gradient `MALAKA` banner, pre-install `SHA256SUMS.txt` `Installation Plan` summary (release tag, upgrade detection, target triple, expected SHA-256 preview, and `PATH` check), `/dev/tty` `[Y/n]` confirmation supporting both `curl ... | sh` and `bash -c "$(curl -sLo- ...)"`, `--yes` (`-y`) unattended mode, atomic binary replacement, and automated PTY tests (`scripts/test-install.sh`) (#2).
+- Colorful interactive shell installer & uninstaller (`scripts/install.sh`) featuring a Truecolor/16-color gradient `MALAKA` banner, a 5-option `/dev/tty` menu (`1` CLI and GUI default, `2` CLI only, `3` GUI only, `4` Uninstall, `5` Exit), pre-flight `SHA256SUMS.txt` `Installation Plan` / `Uninstall Plan` cards, `[Y/n]` confirmation supporting both `curl ... | sh` and `bash -c "$(curl -sLo- ...)"`, `--yes` (`-y`) unattended mode, atomic binary replacement, and automated PTY tests (`scripts/test-install.sh`) (#2, #3).
 
 ### Changed
 
+- Changed `scripts/install.sh` default installation mode to `CLI and GUI` (`malaka-cli` + `malaka-desktop`) without requiring `--with-desktop`, while keeping `--with-desktop`, `--cli-only`, `--gui-only`, and `--uninstall` flags (#3).
 - Shortened native OS file and folder picker confirm button labels (`PathPromptOptions::prompt`) in `malaka-desktop` to `"Select"` in Encrypt mode and `"Select .mlk"` in Decrypt mode (#1).
-- Updated `README.md` installer documentation for interactive `curl | sh`, `bash -c`, `--with-desktop`, and `--yes` workflows (#2).
+- Updated `README.md` installer documentation for the interactive 5-option menu, `curl | sh`, `bash -c`, and `--yes` workflows (#2, #3).
 
 ### Fixed
 

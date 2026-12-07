@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end verification suite for scripts/install.sh (pipe mode, bash -c, PTY confirmation, SHA-256).
+# End-to-end verification suite for scripts/install.sh (5-option menu, pipe mode, bash -c, uninstall, SHA-256).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,12 +18,11 @@ assert_contains() {
 
 sh -n "${INSTALL_SH}"
 bash -n "${INSTALL_SH}"
-printf '[1/7] Shell syntax checks passed\n'
+printf '[1/10] Shell syntax checks passed\n'
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
-# Use a small deterministic executable stub so tar/hash tests run in milliseconds across CI OSes.
 STAGE_SRC="${WORK_DIR}/stage"
 mkdir -p "${STAGE_SRC}"
 cat > "${STAGE_SRC}/malaka-cli" <<'EOF'
@@ -63,24 +62,54 @@ mkdir -p "${RELEASE_DIR}"
 CLI_ASSET="malaka-cli-${TAG}-${TARGET}.tar.gz"
 tar -C "${STAGE_SRC}" -czf "${RELEASE_DIR}/${CLI_ASSET}" malaka-cli LICENSE
 
+GUI_SUPPORTED=0
+DESKTOP_ASSET=""
+if [ "${OS}" = "linux" ] && [ "${ARCH}" = "x86_64" ]; then
+    GUI_SUPPORTED=1
+    DESKTOP_ASSET="Malaka-${TAG}-x86_64.AppImage"
+    cat > "${RELEASE_DIR}/${DESKTOP_ASSET}" <<'EOF'
+#!/bin/sh
+printf 'malaka-desktop appimage stub\n'
+EOF
+    chmod 0755 "${RELEASE_DIR}/${DESKTOP_ASSET}"
+elif [ "${OS}" = "darwin" ]; then
+    GUI_SUPPORTED=1
+    DESKTOP_ASSET="Malaka-${TAG}-${TARGET}.app.tar.gz"
+    MAC_STAGE="${WORK_DIR}/mac-stage/Malaka.app/Contents/MacOS"
+    mkdir -p "${MAC_STAGE}"
+    cat > "${MAC_STAGE}/malaka-desktop" <<'EOF'
+#!/bin/sh
+printf 'malaka-desktop macos stub\n'
+EOF
+    chmod 0755 "${MAC_STAGE}/malaka-desktop"
+    tar -C "${WORK_DIR}/mac-stage" -czf "${RELEASE_DIR}/${DESKTOP_ASSET}" Malaka.app
+fi
+
 (
     cd "${RELEASE_DIR}"
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "${CLI_ASSET}" > SHA256SUMS.txt
+        sha256sum -- * > SHA256SUMS.txt
     else
-        shasum -a 256 "${CLI_ASSET}" > SHA256SUMS.txt
+        shasum -a 256 -- * > SHA256SUMS.txt
     fi
 )
 
-# Helper: drive a shell command inside an isolated Python pseudo-TTY with explicit controlling TTY.
+# Helper: drive a shell command inside a Python PTY, sending answers to sequential prompt triggers.
+# Usage: run_in_pty "<shell cmd>" "<colorterm>" "<trigger1>:::<reply1>" ["<trigger2>:::<reply2>" ...]
 run_in_pty() {
     local cmd="$1"
-    local reply="$2"
-    local colorterm="${3:-truecolor}"
-    python3 - "$cmd" "$reply" "$colorterm" <<'PY'
+    local colorterm="$2"
+    shift 2
+    python3 - "$cmd" "$colorterm" "$@" <<'PY'
 import fcntl, os, pty, select, subprocess, sys, termios, time
 
-cmd, reply, colorterm = sys.argv[1], sys.argv[2], sys.argv[3]
+cmd = sys.argv[1]
+colorterm = sys.argv[2]
+pairs = []
+for raw in sys.argv[3:]:
+    trig, rep = raw.split(":::", 1)
+    pairs.append((trig.encode("utf-8"), rep.encode("utf-8")))
+
 master_fd, slave_fd = pty.openpty()
 
 env = os.environ.copy()
@@ -109,8 +138,9 @@ proc = subprocess.Popen(
 os.close(slave_fd)
 
 captured = bytearray()
-replied = False
-deadline = time.monotonic() + 15.0
+step_idx = 0
+search_offset = 0
+deadline = time.monotonic() + 20.0
 
 while time.monotonic() < deadline:
     rlist, _, _ = select.select([master_fd], [], [], 0.05)
@@ -122,10 +152,15 @@ while time.monotonic() < deadline:
         if not chunk:
             break
         captured.extend(chunk)
-        if not replied and b"[Y/n]" in captured:
+        while step_idx < len(pairs):
+            trig, rep = pairs[step_idx]
+            pos = captured.find(trig, search_offset)
+            if pos == -1:
+                break
+            search_offset = pos + len(trig)
+            step_idx += 1
             time.sleep(0.03)
-            os.write(master_fd, reply.encode("utf-8"))
-            replied = True
+            os.write(master_fd, rep)
     elif proc.poll() is not None:
         break
 
@@ -136,58 +171,135 @@ sys.exit(rc)
 PY
 }
 
-# 1. --help exits 0 and documents --yes.
+# 1. --help documents the 5-option menu and CLI flags.
 HELP_OUT="$(sh "${INSTALL_SH}" --help)"
-assert_contains "${HELP_OUT}" "--yes" "help-flag"
-printf '[2/7] --help check passed\n'
+assert_contains "${HELP_OUT}" "1) CLI and GUI (default)" "help-menu-1"
+assert_contains "${HELP_OUT}" "4) Uninstall" "help-menu-4"
+assert_contains "${HELP_OUT}" "--cli-only" "help-cli-only"
+assert_contains "${HELP_OUT}" "--gui-only" "help-gui-only"
+assert_contains "${HELP_OUT}" "--uninstall" "help-uninstall"
+printf '[2/10] --help check passed\n'
 
-# 2. Interactive curl-pipe simulation (`cat install.sh | sh`) answering `y\n` on a real PTY.
-PREFIX_1="${WORK_DIR}/bin1"
-PTY_OUT_1="$(
+# 2. Option 1 (default via bare Enter at [1-5], then 'y' at [Y/n]) over `cat install.sh | sh`.
+PREFIX_BOTH="${WORK_DIR}/bin-both"
+APPS_BOTH="${WORK_DIR}/apps-both"
+PTY_BOTH_OUT="$(
     MALAKA_RELEASE_BASE_URL="file://${RELEASE_DIR}" \
     MALAKA_VERSION="${TAG}" \
-    MALAKA_INSTALL_DIR="${PREFIX_1}" \
-    run_in_pty "cat '${INSTALL_SH}' | sh" $'y\n' "truecolor"
+    MALAKA_INSTALL_DIR="${PREFIX_BOTH}" \
+    MALAKA_APP_DIR="${APPS_BOTH}" \
+    run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+        "(default: 1):::"$'\n' \
+        "[Y/n]:::"$'y\n'
 )"
-test -x "${PREFIX_1}/malaka-cli"
-"${PREFIX_1}/malaka-cli" --version >/dev/null
-assert_contains "${PTY_OUT_1}" "Installation Plan" "pty-pipe-plan"
-assert_contains "${PTY_OUT_1}" "fresh install" "pty-pipe-fresh"
-assert_contains "${PTY_OUT_1}" "SHA-256 verified" "pty-pipe-sha256"
-assert_contains "${PTY_OUT_1}" "Installation Complete" "pty-pipe-complete"
-if [[ "${PTY_OUT_1}" == *'\033'* ]]; then
+test -x "${PREFIX_BOTH}/malaka-cli"
+"${PREFIX_BOTH}/malaka-cli" --version >/dev/null
+assert_contains "${PTY_BOTH_OUT}" "Select Option" "menu-header"
+assert_contains "${PTY_BOTH_OUT}" "CLI and GUI" "both-mode-label"
+assert_contains "${PTY_BOTH_OUT}" "Installation Complete" "both-complete"
+if [ "${GUI_SUPPORTED}" -eq 1 ]; then
+    test -L "${PREFIX_BOTH}/malaka-desktop"
+    "${PREFIX_BOTH}/malaka-desktop" >/dev/null
+fi
+if [[ "${PTY_BOTH_OUT}" == *'\033'* ]]; then
     echo "FAIL: Literal \\033 escape leaked into output!" >&2
     exit 1
 fi
-printf '[3/7] Interactive curl | sh PTY approval passed\n'
+printf '[3/10] Option 1 (default CLI + GUI via Enter + Y) passed\n'
 
-# 3. Interactive `bash -c "$(cat install.sh)"` pressing bare Enter (default Y) & detecting upgrade.
-PTY_OUT_2="$(
+# 3. Option 2 (CLI only: '2' at menu, bare Enter at [Y/n]) over `bash -c "$(cat install.sh)"`.
+PREFIX_CLI="${WORK_DIR}/bin-cli"
+APPS_CLI="${WORK_DIR}/apps-cli"
+PTY_CLI_OUT="$(
     MALAKA_RELEASE_BASE_URL="file://${RELEASE_DIR}" \
     MALAKA_VERSION="${TAG}" \
-    MALAKA_INSTALL_DIR="${PREFIX_1}" \
-    run_in_pty "bash -c \"\$(cat '${INSTALL_SH}')\"" $'\n' ""
+    MALAKA_INSTALL_DIR="${PREFIX_CLI}" \
+    MALAKA_APP_DIR="${APPS_CLI}" \
+    run_in_pty "bash -c \"\$(cat '${INSTALL_SH}')\"" "" \
+        "(default: 1):::"$'2\n' \
+        "[Y/n]:::"$'\n'
 )"
-assert_contains "${PTY_OUT_2}" "replaces malaka-cli" "pty-bash-c-upgrade"
-assert_contains "${PTY_OUT_2}" "Installation Complete" "pty-bash-c-complete"
-printf '[4/7] Interactive bash -c upgrade passed\n'
+test -x "${PREFIX_CLI}/malaka-cli"
+test ! -e "${PREFIX_CLI}/malaka-desktop"
+assert_contains "${PTY_CLI_OUT}" "CLI only" "cli-only-label"
+assert_contains "${PTY_CLI_OUT}" "Installation Complete" "cli-only-complete"
+printf '[4/10] Option 2 (CLI only) passed\n'
 
-# 4. Interactive `cat install.sh | sh` answering `n\n` cancels cleanly with exit 0 and writes nothing.
+# 4. Option 3 (GUI only: '3' at menu, 'y' at [Y/n]) on supported GUI targets.
+if [ "${GUI_SUPPORTED}" -eq 1 ]; then
+    PREFIX_GUI="${WORK_DIR}/bin-gui"
+    APPS_GUI="${WORK_DIR}/apps-gui"
+    PTY_GUI_OUT="$(
+        MALAKA_RELEASE_BASE_URL="file://${RELEASE_DIR}" \
+        MALAKA_VERSION="${TAG}" \
+        MALAKA_INSTALL_DIR="${PREFIX_GUI}" \
+        MALAKA_APP_DIR="${APPS_GUI}" \
+        run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+            "(default: 1):::"$'3\n' \
+            "[Y/n]:::"$'y\n'
+    )"
+    test ! -e "${PREFIX_GUI}/malaka-cli"
+    test -L "${PREFIX_GUI}/malaka-desktop"
+    "${PREFIX_GUI}/malaka-desktop" >/dev/null
+    assert_contains "${PTY_GUI_OUT}" "GUI only" "gui-only-label"
+    assert_contains "${PTY_GUI_OUT}" "Installation Complete" "gui-only-complete"
+fi
+printf '[5/10] Option 3 (GUI only) passed\n'
+
+# 5. Option 4 (Uninstall: '4' at menu, 'y' at [Y/n]) removes binaries cleanly, keeps .mlk files, and is idempotent.
+touch "${PREFIX_BOTH}/vault.mlk"
+PTY_UNINSTALL_OUT="$(
+    MALAKA_INSTALL_DIR="${PREFIX_BOTH}" \
+    MALAKA_APP_DIR="${APPS_BOTH}" \
+    run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+        "(default: 1):::"$'4\n' \
+        "[Y/n]:::"$'y\n'
+)"
+assert_contains "${PTY_UNINSTALL_OUT}" "Uninstall Plan" "uninstall-plan"
+assert_contains "${PTY_UNINSTALL_OUT}" "Uninstall Complete" "uninstall-complete"
+test ! -e "${PREFIX_BOTH}/malaka-cli"
+test ! -L "${PREFIX_BOTH}/malaka-desktop"
+test ! -e "${PREFIX_BOTH}/Malaka-x86_64.AppImage"
+test ! -d "${APPS_BOTH}/Malaka.app"
+test -f "${PREFIX_BOTH}/vault.mlk"
+
+PTY_UNINSTALL_AGAIN="$(
+    MALAKA_INSTALL_DIR="${PREFIX_BOTH}" \
+    MALAKA_APP_DIR="${APPS_BOTH}" \
+    run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+        "(default: 1):::"$'4\n'
+)"
+assert_contains "${PTY_UNINSTALL_AGAIN}" "No installed Malaka binaries were found" "uninstall-idempotent"
+printf '[6/10] Option 4 (Uninstall + idempotent repeat) passed\n'
+
+# 6. Option 5 (Exit: '5' at menu) quits immediately with exit 0 without network or file changes.
+PREFIX_EXIT="${WORK_DIR}/bin-exit"
+PTY_EXIT_OUT="$(
+    MALAKA_RELEASE_BASE_URL="file:///nonexistent-should-never-be-fetched" \
+    MALAKA_INSTALL_DIR="${PREFIX_EXIT}" \
+    run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+        "(default: 1):::"$'5\n'
+)"
+assert_contains "${PTY_EXIT_OUT}" "Exited installer" "menu-exit"
+test ! -e "${PREFIX_EXIT}"
+printf '[7/10] Option 5 (Exit) passed\n'
+
+# 7. Choosing option 1 then answering 'n' at [Y/n] cancels cleanly without modifying disk.
 PREFIX_CANCEL="${WORK_DIR}/bin-cancel"
 PTY_CANCEL_OUT="$(
     MALAKA_RELEASE_BASE_URL="file://${RELEASE_DIR}" \
     MALAKA_VERSION="${TAG}" \
     MALAKA_INSTALL_DIR="${PREFIX_CANCEL}" \
-    run_in_pty "cat '${INSTALL_SH}' | sh" $'n\n' "truecolor"
+    MALAKA_APP_DIR="${WORK_DIR}/apps-cancel" \
+    run_in_pty "cat '${INSTALL_SH}' | sh" "truecolor" \
+        "(default: 1):::"$'1\n' \
+        "[Y/n]:::"$'n\n'
 )"
-assert_contains "${PTY_CANCEL_OUT}" "Installation cancelled by user" "pty-cancel"
-if [ -e "${PREFIX_CANCEL}/malaka-cli" ]; then
-    echo "FAIL: Cancelled install must not create binary!" >&2
-    exit 1
-fi
-printf '[5/7] Interactive PTY cancellation passed\n'
+assert_contains "${PTY_CANCEL_OUT}" "Cancelled by user" "yn-cancel"
+test ! -e "${PREFIX_CANCEL}/malaka-cli"
+printf '[8/10] Option 1 + N cancel passed\n'
 
-# 5. Detached non-TTY pipe without --yes rejects with exit 1 and instructs to pass --yes.
+# 8. Detached non-TTY pipe without --yes rejects with exit 1 and instructs to pass --yes.
 PREFIX_NOTTY="${WORK_DIR}/bin-notty"
 set +e
 NOTTY_OUT="$(
@@ -221,16 +333,21 @@ if [ "${NOTTY_RC}" -eq 0 ]; then
 fi
 assert_contains "${NOTTY_OUT}" "--yes" "notty-requires-yes"
 test ! -e "${PREFIX_NOTTY}/malaka-cli"
-printf '[6/7] Non-TTY rejection without --yes passed\n'
+printf '[9/10] Non-TTY rejection without --yes passed\n'
 
-# 6. NO_COLOR=1 + --yes installs cleanly with zero ANSI escape sequences, and tampered archive fails.
+# 9. NO_COLOR=1 + --yes installs default (CLI + GUI) cleanly with zero ANSI escapes, and tampered archive fails.
 PREFIX_NOCOLOR="${WORK_DIR}/bin-nocolor"
+APPS_NOCOLOR="${WORK_DIR}/apps-nocolor"
 NOCOLOR_OUT="$(
     NO_COLOR=1 \
     MALAKA_RELEASE_BASE_URL="file://${RELEASE_DIR}" \
+    MALAKA_APP_DIR="${APPS_NOCOLOR}" \
     sh "${INSTALL_SH}" --yes --version "${TAG}" --prefix "${PREFIX_NOCOLOR}"
 )"
 test -x "${PREFIX_NOCOLOR}/malaka-cli"
+if [ "${GUI_SUPPORTED}" -eq 1 ]; then
+    test -L "${PREFIX_NOCOLOR}/malaka-desktop"
+fi
 ESC_CHAR="$(printf '\033')"
 if [[ "${NOCOLOR_OUT}" == *"${ESC_CHAR}"* ]]; then
     echo "FAIL: NO_COLOR=1 output contained ANSI escape codes!" >&2
@@ -245,7 +362,8 @@ PREFIX_BAD="${WORK_DIR}/bin-bad"
 set +e
 BAD_OUT="$(
     MALAKA_RELEASE_BASE_URL="file://${BAD_RELEASE}" \
-    sh "${INSTALL_SH}" --yes --version "${TAG}" --prefix "${PREFIX_BAD}" 2>&1
+    MALAKA_APP_DIR="${WORK_DIR}/apps-bad" \
+    sh "${INSTALL_SH}" --cli-only --yes --version "${TAG}" --prefix "${PREFIX_BAD}" 2>&1
 )"
 BAD_RC=$?
 set -e
@@ -255,4 +373,4 @@ if [ "${BAD_RC}" -eq 0 ]; then
 fi
 assert_contains "${BAD_OUT}" "SHA-256 mismatch" "tampered-sha256"
 test ! -e "${PREFIX_BAD}/malaka-cli"
-printf '[7/7] NO_COLOR and SHA-256 tamper rejection passed\n'
+printf '[10/10] NO_COLOR default CLI+GUI and SHA-256 tamper rejection passed\n'
