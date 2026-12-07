@@ -2,9 +2,9 @@
 
 Malaka encrypts, decrypts, and inspects individual files into portable `.mlk` containers completely offline. It runs with zero accounts, zero cloud sync, zero background daemons, and zero network dependencies.
 
-## Beta status
+## Release status
 
-Malaka is at version `v0.1.0-beta.2`. This is an early pre-release beta for testing, inspection, and feedback. Keep verified plaintext copies of irreplaceable data while beta releases are active.
+Malaka is at version `v0.1.0`. This is the first stable `0.x` release for Linux, macOS, and Windows. Keep verified plaintext backups of irreplaceable data before deleting originals.
 
 ## Demo
 
@@ -81,16 +81,16 @@ brew install --HEAD https://raw.githubusercontent.com/leonardobetti/malaka/main/
 
 Pre-built desktop archives are attached to each GitHub Release alongside `SHA256SUMS.txt`:
 
-- Linux x86_64 AppImage is `Malaka-v0.1.0-beta.2-x86_64.AppImage`.
-- macOS Apple Silicon and Intel bundles are `Malaka-v0.1.0-beta.2-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.1.0-beta.2-x86_64-apple-darwin.app.tar.gz`.
-- Windows x86_64 bundle is `malaka-desktop-v0.1.0-beta.2-x86_64-pc-windows-msvc.zip`.
+- Linux x86_64 AppImage is `Malaka-v0.1.0-x86_64.AppImage`.
+- macOS Apple Silicon and Intel bundles are `Malaka-v0.1.0-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.1.0-x86_64-apple-darwin.app.tar.gz`.
+- Windows x86_64 bundle is `malaka-desktop-v0.1.0-x86_64-pc-windows-msvc.zip`.
 
 Verify the checksum and run the Linux AppImage directly:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-chmod +x Malaka-v0.1.0-beta.2-x86_64.AppImage
-./Malaka-v0.1.0-beta.2-x86_64.AppImage
+chmod +x Malaka-v0.1.0-x86_64.AppImage
+./Malaka-v0.1.0-x86_64.AppImage
 ```
 
 ### Build from source with mise
@@ -130,8 +130,8 @@ malaka-desktop
 
 Malaka follows Semantic Versioning 2.0.0 (`MAJOR.MINOR.PATCH`, with pre-release identifiers such as `-beta.1`).
 
-- `0.1.0-beta.1` marks the initial public beta release. CLI flags, UI details, and packaging scripts may still change before `1.0.0`.
-- Binary format versions increment independently in byte 4 of the `.mlk` header. Format version 1 files stay readable across `1.x` updates.
+- `0.1.0` marks the first non-beta release. CLI flags, UI details, and packaging scripts may still change before `1.0.0`.
+- Binary format versions increment independently in byte 4 of the `.mlk` header. Format version 1 and version 2 files stay readable across `0.x` and `1.x` updates.
 
 ## Open source license
 

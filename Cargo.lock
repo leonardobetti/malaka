@@ -3696,7 +3696,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "malaka-cli"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "malaka-core"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "malaka-desktop"
-version = "0.1.0-beta.2"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-ce",

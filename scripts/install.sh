@@ -148,7 +148,7 @@ Options:
   --gui, --gui-only      Install malaka-desktop GUI only
   --uninstall            Uninstall installed Malaka binaries
   -y, --yes              Skip interactive prompts (defaults to CLI + GUI if no mode set)
-  --version <tag>        Install a specific release tag (e.g., v0.1.0-beta.2); defaults to latest
+  --version <tag>        Install a specific release tag (e.g., v0.1.0); defaults to latest
   --prefix <dir>         Binary install directory (default: $MALAKA_INSTALL_DIR or ~/.local/bin)
   --color <mode>         Color output: auto, always, or never (default: auto)
   -h, --help             Show this help message
@@ -240,7 +240,7 @@ while [ "$#" -gt 0 ]; do
         --version)
             if [ "$#" -lt 2 ]; then
                 init_ui
-                die "--version requires a tag argument (e.g., v0.1.0-beta.2)."
+                die "--version requires a tag argument (e.g., v0.1.0)."
             fi
             VERSION="$2"
             shift 2
