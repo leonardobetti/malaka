@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::MalakaError;
+use crate::format::PayloadKind;
 
 /// Maximum permitted plaintext file size in v1 (`1 GiB` = `1_073_741_824` bytes).
 pub const MAX_FILE_SIZE: u64 = 1_073_741_824;
@@ -41,7 +42,7 @@ pub struct ValidatedInput {
 /// [`MalakaError::FileTooLarge`], [`MalakaError::InvalidFilename`], or [`MalakaError::Io`].
 pub fn validate_lock_input(path: &Path) -> Result<ValidatedInput, MalakaError> {
     let meta = fs::metadata(path)?;
-    validate_lock_metadata(path, &meta)
+    validate_lock_metadata(path, &meta, None)
 }
 
 pub(crate) fn validate_lock_file_handle(
@@ -49,12 +50,38 @@ pub(crate) fn validate_lock_file_handle(
     file: &fs::File,
 ) -> Result<ValidatedInput, MalakaError> {
     let meta = file.metadata()?;
-    validate_lock_metadata(path, &meta)
+    validate_lock_metadata(path, &meta, None)
 }
 
-fn validate_lock_metadata(path: &Path, meta: &fs::Metadata) -> Result<ValidatedInput, MalakaError> {
-    let info = extract_regular_file_info(path, meta)?;
-    let _ = validate_decrypted_basename(&info.file_name)?;
+pub(crate) fn validate_lock_input_with_override(
+    path: &Path,
+    display_name_override: Option<&str>,
+) -> Result<ValidatedInput, MalakaError> {
+    let meta = fs::metadata(path)?;
+    validate_lock_metadata(path, &meta, display_name_override)
+}
+
+pub(crate) fn validate_lock_file_handle_with_override(
+    path: &Path,
+    file: &fs::File,
+    display_name_override: Option<&str>,
+) -> Result<ValidatedInput, MalakaError> {
+    let meta = file.metadata()?;
+    validate_lock_metadata(path, &meta, display_name_override)
+}
+
+fn validate_lock_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    display_name_override: Option<&str>,
+) -> Result<ValidatedInput, MalakaError> {
+    let mut info = extract_regular_file_info(path, meta)?;
+    if let Some(override_name) = display_name_override {
+        let safe_override = validate_decrypted_basename(override_name)?;
+        safe_override.clone_into(&mut info.file_name);
+    } else {
+        let _ = validate_decrypted_basename(&info.file_name)?;
+    }
     if info.size_bytes > MAX_FILE_SIZE {
         return Err(MalakaError::FileTooLarge {
             size: info.size_bytes,
@@ -199,6 +226,34 @@ pub fn resolve_lock_output_path(input_path: &Path) -> Result<PathBuf, MalakaErro
     };
 
     resolve_collision_free_path(parent_dir, stem, Some(MLK_EXTENSION))
+}
+
+/// Resolves a collision-free `.mlk` output path inside `output_dir` for `display_name`.
+///
+/// Validates `display_name` against traversal and reserved-name rules. For
+/// [`PayloadKind::SingleFile`], strips the final extension (`alice.png` -> `alice.mlk`) while
+/// preserving dotfiles (`.bashrc` -> `.bashrc.mlk`). For [`PayloadKind::DirectoryTar`], appends
+/// `.mlk` directly to the full directory name (`v1.0` -> `v1.0.mlk`).
+///
+/// # Errors
+///
+/// Returns [`MalakaError::InvalidFilename`] if `display_name` fails safety validation, or
+/// [`MalakaError::OutputCollisionExhausted`] if no free candidate path is found.
+pub fn resolve_lock_output_path_in_dir(
+    output_dir: &Path,
+    display_name: &str,
+    payload_kind: PayloadKind,
+) -> Result<PathBuf, MalakaError> {
+    let safe_name = validate_decrypted_basename(display_name)?;
+    let stem = match payload_kind {
+        PayloadKind::DirectoryTar => safe_name,
+        PayloadKind::SingleFile => Path::new(safe_name)
+            .file_stem()
+            .and_then(|os| os.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(safe_name),
+    };
+    resolve_collision_free_path(output_dir, stem, Some(MLK_EXTENSION))
 }
 
 /// Resolves a collision-free output path in `dir` for a validated decrypted `basename`.

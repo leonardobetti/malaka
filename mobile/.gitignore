@@ -1,0 +1,13 @@
+/node_modules/
+/.expo/
+/dist/
+/android/
+/ios/
+*.jks
+*.keystore
+*.apk
+*.aab
+*.mlk
+modules/malaka-native/android/build/
+modules/malaka-native/android/src/main/jniLibs/
+modules/malaka-native/android/src/main/java/uniffi/

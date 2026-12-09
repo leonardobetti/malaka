@@ -67,6 +67,12 @@ pub enum MalakaError {
     #[error("directories are not supported; select a single file")]
     DirectoryNotSupported,
 
+    /// `.mlk` v2 container holds a directory archive, rejected under [`crate::PayloadPolicy::SingleFileOnly`].
+    #[error(
+        "This .mlk file contains an encrypted folder, which is currently supported on Malaka Desktop and CLI."
+    )]
+    DirectoryPayloadNotSupported,
+
     /// Input path is not a regular file.
     #[error("input path is not a regular file")]
     NotARegularFile,

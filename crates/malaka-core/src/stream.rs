@@ -25,9 +25,10 @@ use crate::format::{
     POLY1305_TAG_LEN, PayloadKind,
 };
 use crate::naming::{
-    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_directory_path,
-    resolve_unlock_output_path, validate_decrypted_basename, validate_lock_file_handle,
-    validate_unlock_file_handle,
+    MAX_FILE_SIZE, resolve_lock_output_path, resolve_lock_output_path_in_dir,
+    resolve_unlock_directory_path, resolve_unlock_output_path, validate_decrypted_basename,
+    validate_lock_file_handle, validate_lock_file_handle_with_override,
+    validate_lock_input_with_override, validate_unlock_file_handle,
 };
 
 /// Maximum plaintext byte length of a filename inside Chunk 0 metadata (`u16::MAX`).
@@ -75,6 +76,40 @@ pub struct ProgressUpdate {
     pub bytes_processed: u64,
     /// Total expected input bytes.
     pub total_bytes: u64,
+}
+
+/// Policy controlling which `.mlk` payload kinds are accepted during decryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PayloadPolicy {
+    /// Accepts both single files and directory archives (`.mlk` v1 and v2).
+    #[default]
+    Any,
+    /// Accepts only single-file payloads; rejects `.mlk` v2 directory archives before extraction.
+    SingleFileOnly,
+}
+
+/// Options controlling `.mlk` decryption behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct DecryptOptions {
+    /// Policy controlling whether directory archive payloads are allowed.
+    pub payload_policy: PayloadPolicy,
+}
+
+impl DecryptOptions {
+    /// Creates decryption options with the specified [`PayloadPolicy`].
+    #[must_use]
+    pub const fn new(payload_policy: PayloadPolicy) -> Self {
+        Self { payload_policy }
+    }
+
+    /// Returns a copy of these options with an updated [`PayloadPolicy`].
+    #[must_use]
+    pub const fn with_payload_policy(mut self, payload_policy: PayloadPolicy) -> Self {
+        self.payload_policy = payload_policy;
+        self
+    }
 }
 
 /// Encrypts a single file into a sibling `.mlk` v1 container, leaving the original untouched.
@@ -185,8 +220,120 @@ where
     )
 }
 
+/// Encrypts a single regular file into `output_dir` as an `.mlk` v2 container.
+///
+/// When `display_name_override` is `Some`, the validated override name is stored in encrypted
+/// Chunk 0 metadata, used for smart compression extension detection, and used for the
+/// collision-safe `.mlk` filename inside `output_dir`.
+///
+/// # Errors
+///
+/// Returns [`MalakaError::DirectoryNotSupported`] if `input_path` is a directory,
+/// [`MalakaError::SymlinkNotSupported`] if `input_path` is a symbolic link,
+/// [`MalakaError::InvalidFilename`] if the effective filename fails safety checks,
+/// [`MalakaError::Cancelled`] if `cancel` is set to `true`, or other [`MalakaError`] variants
+/// on validation, cryptographic, or I/O failure.
+pub fn encrypt_file_to_dir<F>(
+    input_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    display_name_override: Option<&str>,
+    passphrase: &Passphrase,
+    options: EncryptOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    let input_path = input_path.as_ref();
+    let meta = fs::symlink_metadata(input_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(MalakaError::SymlinkNotSupported);
+    }
+    if meta.is_dir() {
+        return Err(MalakaError::DirectoryNotSupported);
+    }
+    encrypt_path_to_dir(
+        input_path,
+        output_dir,
+        display_name_override,
+        passphrase,
+        options,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Encrypts a single regular file OR a directory into `output_dir` as an `.mlk` v2 container.
+///
+/// When `display_name_override` is `Some`, the validated override name is stored in encrypted
+/// Chunk 0 metadata and used for the collision-safe `.mlk` filename inside `output_dir`.
+///
+/// # Errors
+///
+/// Returns [`MalakaError::Cancelled`] if `cancel` is set to `true`,
+/// [`MalakaError::SymlinkNotSupported`] if the input or any directory entry is a symbolic link,
+/// [`MalakaError::InvalidFilename`] if the effective name fails safety checks,
+/// [`MalakaError::FileTooLarge`] if plaintext exceeds `1 GiB`, or other [`MalakaError`] variants
+/// on validation, cryptographic, or I/O failure.
+pub fn encrypt_path_to_dir<F>(
+    input_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    display_name_override: Option<&str>,
+    passphrase: &Passphrase,
+    options: EncryptOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    let salt = random_salt()?;
+    let nonce_prefix = random_nonce_prefix()?;
+    let header = HeaderInfo::new_v2_passphrase(salt, nonce_prefix);
+    encrypt_path_to_dir_with_header(
+        input_path.as_ref(),
+        Some(output_dir.as_ref()),
+        display_name_override,
+        passphrase,
+        &header,
+        options,
+        cancel,
+        on_progress,
+    )
+}
+
 pub(crate) fn encrypt_path_with_header<F>(
     input_path: &Path,
+    passphrase: &Passphrase,
+    header: &HeaderInfo,
+    options: EncryptOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    encrypt_path_to_dir_with_header(
+        input_path,
+        None,
+        None,
+        passphrase,
+        header,
+        options,
+        cancel,
+        on_progress,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads explicit output directory, display name override, header, and progress callbacks"
+)]
+pub(crate) fn encrypt_path_to_dir_with_header<F>(
+    input_path: &Path,
+    output_dir: Option<&Path>,
+    display_name_override: Option<&str>,
     passphrase: &Passphrase,
     header: &HeaderInfo,
     options: EncryptOptions,
@@ -208,6 +355,9 @@ where
             mode: header.auth_mode,
         });
     }
+    if let Some(dir) = output_dir {
+        validate_output_dir(dir)?;
+    }
 
     let meta = fs::symlink_metadata(input_path)?;
     if meta.file_type().is_symlink() {
@@ -222,6 +372,8 @@ where
     if meta.is_dir() {
         return encrypt_directory_v2(
             input_path,
+            output_dir,
+            display_name_override,
             passphrase,
             header,
             options,
@@ -237,6 +389,8 @@ where
 
     encrypt_single_file_v2(
         input_path,
+        output_dir,
+        display_name_override,
         passphrase,
         header,
         options,
@@ -246,8 +400,14 @@ where
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper keeps explicit directory encryption parameters without a wrapper struct"
+)]
 fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
     input_path: &Path,
+    output_dir: Option<&Path>,
+    display_name_override: Option<&str>,
     passphrase: &Passphrase,
     header: &HeaderInfo,
     options: EncryptOptions,
@@ -256,13 +416,18 @@ fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
     on_progress: &mut F,
 ) -> Result<PathBuf, MalakaError> {
     let scan = scan_directory_with_cancel(input_path, cancel)?;
-    if scan.dir_name.len() > max_chunk_name_len {
+    let effective_dir_name = match display_name_override {
+        Some(name) => validate_decrypted_basename(name)?.to_owned(),
+        None => scan.dir_name,
+    };
+    if effective_dir_name.len() > max_chunk_name_len {
         return Err(MalakaError::InvalidFilename {
             reason: "directory name exceeds metadata chunk capacity",
         });
     }
+    let target_dir = output_dir.unwrap_or(&scan.parent_dir);
     let (compression_id, deflate_level) =
-        resolve_compression(options.compression, true, &scan.dir_name);
+        resolve_compression(options.compression, true, &effective_dir_name);
 
     on_progress(ProgressUpdate {
         stage: OperationStage::DerivingKey,
@@ -273,7 +438,7 @@ fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
     let key = derive_key(passphrase, header)?;
     check_cancelled(cancel)?;
 
-    let (temp_file, guard) = TempFileGuard::create_sibling(&scan.parent_dir)?;
+    let (temp_file, guard) = TempFileGuard::create_sibling(target_dir)?;
     let mut writer = io::BufWriter::new(temp_file);
     let chunk_writer = start_v2_chunk_writer(
         &mut writer,
@@ -281,7 +446,7 @@ fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
         &key,
         PayloadKind::DirectoryTar,
         compression_id,
-        &scan.dir_name,
+        &effective_dir_name,
         cancel,
     )?;
 
@@ -319,11 +484,27 @@ fn encrypt_directory_v2<F: FnMut(ProgressUpdate)>(
         total_bytes: scan.total_bytes,
     });
 
-    guard.commit(|| resolve_lock_output_path(input_path))
+    guard.commit(|| {
+        if output_dir.is_some() || display_name_override.is_some() {
+            resolve_lock_output_path_in_dir(
+                target_dir,
+                &effective_dir_name,
+                PayloadKind::DirectoryTar,
+            )
+        } else {
+            resolve_lock_output_path(input_path)
+        }
+    })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper keeps explicit single-file encryption parameters without a wrapper struct"
+)]
 fn encrypt_single_file_v2<F: FnMut(ProgressUpdate)>(
     input_path: &Path,
+    output_dir: Option<&Path>,
+    display_name_override: Option<&str>,
     passphrase: &Passphrase,
     header: &HeaderInfo,
     options: EncryptOptions,
@@ -331,14 +512,16 @@ fn encrypt_single_file_v2<F: FnMut(ProgressUpdate)>(
     cancel: &AtomicBool,
     on_progress: &mut F,
 ) -> Result<PathBuf, MalakaError> {
-    let _precheck = crate::naming::validate_lock_input(input_path)?;
+    let _precheck = validate_lock_input_with_override(input_path, display_name_override)?;
     let input_file = File::open(input_path)?;
-    let input = validate_lock_file_handle(input_path, &input_file)?;
+    let input =
+        validate_lock_file_handle_with_override(input_path, &input_file, display_name_override)?;
     if input.file_name.len() > max_chunk_name_len {
         return Err(MalakaError::InvalidFilename {
             reason: "filename exceeds metadata chunk capacity",
         });
     }
+    let target_dir = output_dir.unwrap_or(&input.parent_dir);
 
     let (compression_id, deflate_level) =
         resolve_compression(options.compression, false, &input.file_name);
@@ -352,7 +535,7 @@ fn encrypt_single_file_v2<F: FnMut(ProgressUpdate)>(
     let key = derive_key(passphrase, header)?;
     check_cancelled(cancel)?;
 
-    let (temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
+    let (temp_file, guard) = TempFileGuard::create_sibling(target_dir)?;
     let mut writer = io::BufWriter::new(temp_file);
     let chunk_writer = start_v2_chunk_writer(
         &mut writer,
@@ -405,7 +588,13 @@ fn encrypt_single_file_v2<F: FnMut(ProgressUpdate)>(
         total_bytes: input.size_bytes,
     });
 
-    guard.commit(|| resolve_lock_output_path(input_path))
+    guard.commit(|| {
+        if output_dir.is_some() || display_name_override.is_some() {
+            resolve_lock_output_path_in_dir(target_dir, &input.file_name, PayloadKind::SingleFile)
+        } else {
+            resolve_lock_output_path(input_path)
+        }
+    })
 }
 
 pub(crate) fn encrypt_file_with_header<F>(
@@ -696,9 +885,66 @@ where
     )
 }
 
+/// Decrypts an `.mlk` v1 or v2 file into `output_dir` with explicit [`DecryptOptions`].
+///
+/// When `options.payload_policy` is [`PayloadPolicy::SingleFileOnly`], `.mlk` v2 directory
+/// archives are rejected with [`MalakaError::DirectoryPayloadNotSupported`] immediately after
+/// authenticating Chunk 0 metadata and before writing any temporary files or extracting data.
+///
+/// # Errors
+///
+/// Returns [`MalakaError::DirectoryPayloadNotSupported`] when a directory archive is rejected
+/// by `options.payload_policy`, [`MalakaError::Cancelled`] if `cancel` is set to `true`, or
+/// other [`MalakaError`] variants on wrong passphrase, tampering, truncation, unsafe filenames,
+/// decompression bombs, or I/O failure.
+pub fn decrypt_file_to_dir<F>(
+    input_path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    passphrase: &Passphrase,
+    options: DecryptOptions,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    decrypt_file_to_dir_with_limit(
+        input_path.as_ref(),
+        Some(output_dir.as_ref()),
+        passphrase,
+        options,
+        MAX_EXTRACTED_SIZE,
+        cancel,
+        on_progress,
+    )
+}
+
 pub(crate) fn decrypt_file_with_limit<F>(
     input_path: &Path,
     passphrase: &Passphrase,
+    max_extracted_size: u64,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<PathBuf, MalakaError>
+where
+    F: FnMut(ProgressUpdate),
+{
+    decrypt_file_to_dir_with_limit(
+        input_path,
+        None,
+        passphrase,
+        DecryptOptions::default(),
+        max_extracted_size,
+        cancel,
+        on_progress,
+    )
+}
+
+pub(crate) fn decrypt_file_to_dir_with_limit<F>(
+    input_path: &Path,
+    output_dir: Option<&Path>,
+    passphrase: &Passphrase,
+    options: DecryptOptions,
     max_extracted_size: u64,
     cancel: &AtomicBool,
     mut on_progress: F,
@@ -707,9 +953,13 @@ where
     F: FnMut(ProgressUpdate),
 {
     check_cancelled(cancel)?;
+    if let Some(dir) = output_dir {
+        validate_output_dir(dir)?;
+    }
     let _precheck = crate::naming::validate_unlock_input(input_path)?;
     let input_file = File::open(input_path)?;
     let input = validate_unlock_file_handle(input_path, &input_file)?;
+    let target_dir = output_dir.unwrap_or(&input.parent_dir);
 
     let mut reader = io::BufReader::new(input_file);
     let header_bytes = read_header_exact(&mut reader)?;
@@ -735,10 +985,16 @@ where
     // Authenticate and decode Chunk 0 before touching disk for the output temp file/dir.
     let meta = read_and_decrypt_metadata(&mut reader, &cipher, &header, &header_bytes)?;
 
+    if matches!(options.payload_policy, PayloadPolicy::SingleFileOnly)
+        && meta.payload_kind == PayloadKind::DirectoryTar
+    {
+        return Err(MalakaError::DirectoryPayloadNotSupported);
+    }
+
     if header.version == FORMAT_VERSION_1 {
         // Write directly to the temp file handle (no BufWriter) so plaintext chunks never sit
         // in an un-zeroized standard library heap buffer.
-        let (mut temp_file, guard) = TempFileGuard::create_sibling(&input.parent_dir)?;
+        let (mut temp_file, guard) = TempFileGuard::create_sibling(target_dir)?;
 
         decrypt_payload_chunks(
             &mut reader,
@@ -761,7 +1017,7 @@ where
             total_bytes: input.size_bytes,
         });
 
-        return guard.commit(|| resolve_unlock_output_path(&input.parent_dir, &meta.root_name));
+        return guard.commit(|| resolve_unlock_output_path(target_dir, &meta.root_name));
     }
 
     let mut chunk_reader = ChunkDecryptReader::new(
@@ -777,7 +1033,7 @@ where
     decrypt_v2_payload(
         &mut chunk_reader,
         &meta,
-        &input.parent_dir,
+        target_dir,
         input.size_bytes,
         max_extracted_size,
         cancel,
@@ -1478,6 +1734,17 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), MalakaError> {
     } else {
         Ok(())
     }
+}
+
+fn validate_output_dir(output_dir: &Path) -> Result<(), MalakaError> {
+    let meta = fs::metadata(output_dir)?;
+    if !meta.is_dir() {
+        return Err(MalakaError::Io(io::Error::new(
+            ErrorKind::NotADirectory,
+            "output directory path is not a directory",
+        )));
+    }
+    Ok(())
 }
 
 fn read_header_exact<R: Read>(reader: &mut R) -> Result<[u8; HEADER_SIZE], MalakaError> {
@@ -2732,6 +2999,201 @@ mod tests {
             count_all_temp_artifacts(&dir),
             0,
             "decrypt temp dir must be deleted"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_dir_override_and_collision_suffixing() {
+        let dir = test_dir("to_dir_override_collisions");
+        let src_dir = dir.join("src");
+        let enc_out = dir.join("enc_out");
+        let dec_out = dir.join("dec_out");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&enc_out).expect("mkdir enc_out");
+        fs::create_dir_all(&dec_out).expect("mkdir dec_out");
+
+        let pass = Passphrase::new("mobile-bridge-passphrase");
+        let cancel = AtomicBool::new(false);
+
+        let cached_src = src_dir.join("saf_tmp_98213.bin");
+        let payload = b"Sensitive mobile document contents repeated ".repeat(200);
+        fs::write(&cached_src, &payload).expect("write cached source");
+
+        let mlk1 = encrypt_path_to_dir_with_header(
+            &cached_src,
+            Some(&enc_out),
+            Some("Passport.txt"),
+            &pass,
+            &fast_v2_header(4_096),
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt_to_dir with override");
+        assert_eq!(
+            mlk1,
+            enc_out.join("Passport.mlk"),
+            "override display name must drive .mlk output name in output_dir"
+        );
+
+        let mlk2 = encrypt_path_to_dir_with_header(
+            &cached_src,
+            Some(&enc_out),
+            Some("Passport.txt"),
+            &pass,
+            &fast_v2_header(4_096),
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("second encrypt_to_dir with collision");
+        assert_eq!(
+            mlk2,
+            enc_out.join("Passport (1).mlk"),
+            "colliding output in output_dir must auto-suffix"
+        );
+
+        let dec1 = decrypt_file_to_dir(
+            &mlk1,
+            &dec_out,
+            &pass,
+            DecryptOptions::new(PayloadPolicy::SingleFileOnly),
+            &cancel,
+            |_| {},
+        )
+        .expect("decrypt_file_to_dir single file");
+        assert_eq!(
+            dec1,
+            dec_out.join("Passport.txt"),
+            "decrypted file must restore override display name in output_dir"
+        );
+        assert_eq!(
+            fs::read(&dec1).expect("read dec1"),
+            payload,
+            "decrypted payload mismatch"
+        );
+
+        let dec2 = decrypt_file_to_dir(
+            &mlk2,
+            &dec_out,
+            &pass,
+            DecryptOptions::new(PayloadPolicy::SingleFileOnly),
+            &cancel,
+            |_| {},
+        )
+        .expect("second decrypt_file_to_dir with collision");
+        assert_eq!(
+            dec2,
+            dec_out.join("Passport (1).txt"),
+            "colliding decrypted output in output_dir must auto-suffix"
+        );
+
+        let bad_override = encrypt_file_to_dir(
+            &cached_src,
+            &enc_out,
+            Some("../evil.txt"),
+            &pass,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        );
+        assert!(
+            matches!(bad_override, Err(MalakaError::InvalidFilename { .. })),
+            "traversal override name must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_policy_rejects_directory_archive() {
+        let dir = test_dir("single_file_policy");
+        let src_dir = dir.join("src");
+        let enc_out = dir.join("enc_out");
+        let dec_out = dir.join("dec_out");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&enc_out).expect("mkdir enc_out");
+        fs::create_dir_all(&dec_out).expect("mkdir dec_out");
+
+        let pass = Passphrase::new("mobile-bridge-passphrase");
+        let cancel = AtomicBool::new(false);
+
+        let folder = src_dir.join("my-folder");
+        fs::create_dir_all(&folder).expect("mkdir folder");
+        fs::write(folder.join("note.txt"), b"inside folder").expect("write note");
+        let file_only_dir_err = encrypt_file_to_dir(
+            &folder,
+            &enc_out,
+            None,
+            &pass,
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        );
+        assert!(
+            matches!(file_only_dir_err, Err(MalakaError::DirectoryNotSupported)),
+            "encrypt_file_to_dir must reject directories"
+        );
+
+        let folder_mlk = encrypt_path_to_dir_with_header(
+            &folder,
+            Some(&enc_out),
+            Some("SharedDocs"),
+            &pass,
+            &fast_v2_header(4_096),
+            EncryptOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .expect("encrypt folder to dir");
+        assert_eq!(
+            folder_mlk,
+            enc_out.join("SharedDocs.mlk"),
+            "folder override name must be used"
+        );
+
+        let rejected = decrypt_file_to_dir(
+            &folder_mlk,
+            &dec_out,
+            &pass,
+            DecryptOptions::new(PayloadPolicy::SingleFileOnly),
+            &cancel,
+            |_| {},
+        );
+        assert!(
+            matches!(rejected, Err(MalakaError::DirectoryPayloadNotSupported)),
+            "SingleFileOnly must reject DirectoryTar with DirectoryPayloadNotSupported, got {rejected:?}"
+        );
+        assert!(
+            !dec_out.join("SharedDocs").exists(),
+            "rejected directory must not be extracted"
+        );
+        assert_eq!(
+            count_all_temp_artifacts(&dec_out),
+            0,
+            "rejected directory must leave zero temp artifacts"
+        );
+
+        let extracted = decrypt_file_to_dir(
+            &folder_mlk,
+            &dec_out,
+            &pass,
+            DecryptOptions::new(PayloadPolicy::Any),
+            &cancel,
+            |_| {},
+        )
+        .expect("PayloadPolicy::Any must extract folder");
+        assert_eq!(
+            extracted,
+            dec_out.join("SharedDocs"),
+            "folder path mismatch"
+        );
+        assert_eq!(
+            fs::read(extracted.join("note.txt")).expect("read extracted note"),
+            b"inside folder",
+            "extracted folder contents mismatch"
         );
 
         let _ = fs::remove_dir_all(&dir);

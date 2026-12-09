@@ -4,7 +4,7 @@ Malaka encrypts, decrypts, and inspects individual files into portable `.mlk` co
 
 ## Release status
 
-Malaka is at version `v0.1.0`. This is the first stable `0.x` release for Linux, macOS, and Windows. Keep verified plaintext backups of irreplaceable data before deleting originals.
+Malaka is at version `v0.2.0` for Linux, macOS, Windows, and Android. Keep verified plaintext backups of irreplaceable data before deleting originals.
 
 ## Demo
 
@@ -81,16 +81,31 @@ brew install --HEAD https://raw.githubusercontent.com/leonardobetti/malaka/main/
 
 Pre-built desktop archives are attached to each GitHub Release alongside `SHA256SUMS.txt`:
 
-- Linux x86_64 AppImage is `Malaka-v0.1.0-x86_64.AppImage`.
-- macOS Apple Silicon and Intel bundles are `Malaka-v0.1.0-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.1.0-x86_64-apple-darwin.app.tar.gz`.
-- Windows x86_64 bundle is `malaka-desktop-v0.1.0-x86_64-pc-windows-msvc.zip`.
+- Linux x86_64 AppImage is `Malaka-v0.2.0-x86_64.AppImage`.
+- macOS Apple Silicon and Intel bundles are `Malaka-v0.2.0-aarch64-apple-darwin.app.tar.gz` and `Malaka-v0.2.0-x86_64-apple-darwin.app.tar.gz`.
+- Windows x86_64 bundle is `malaka-desktop-v0.2.0-x86_64-pc-windows-msvc.zip`.
 
 Verify the checksum and run the Linux AppImage directly:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-chmod +x Malaka-v0.1.0-x86_64.AppImage
-./Malaka-v0.1.0-x86_64.AppImage
+chmod +x Malaka-v0.2.0-x86_64.AppImage
+./Malaka-v0.2.0-x86_64.AppImage
+```
+
+### Android APK
+
+Pre-built offline Android APKs are attached to each GitHub Release alongside `SHA256SUMS.txt`:
+
+- `Malaka-v0.2.0-android-arm64-v8a.apk` (~20 MB, recommended for modern Android phones).
+- `Malaka-v0.2.0-android-universal.apk` (universal `arm64-v8a`, `armeabi-v7a`, and `x86_64` build for older devices and emulators).
+
+Malaka for Android uses the same Rust `malaka-core` engine via UniFFI (`malaka-ffi`), supports single-file `.mlk` v1/v2 encryption, decryption, header inspection, and "Open with Malaka" intents, saves outputs to `Downloads/Malaka/` (with Share / Export and optional SAF folder save), enforces `FLAG_SECURE` against screenshots, and strips `android.permission.INTERNET` and `SYSTEM_ALERT_WINDOW` from release builds.
+
+Build the Android APKs locally from source (requires JDK 17, Android SDK/NDK 27, `cargo-ndk`, and Node):
+
+```sh
+./scripts/build-android-apk.sh
 ```
 
 ### Build from source with mise
@@ -142,5 +157,7 @@ Malaka is open source software licensed under `AGPL-3.0-only`. See [LICENSE](LIC
 - `crates/malaka-core` contains format parsing, key derivation, and streaming AEAD encryption.
 - `crates/malaka-cli` provides the CLI commands and `ratatui` terminal interface.
 - `crates/malaka-desktop` implements the native `gpui-ce` desktop window.
+- `crates/malaka-ffi` exposes `malaka-core` to mobile platforms through UniFFI bindings.
+- `mobile/` contains the Expo (React Native) Android application and local Kotlin native module.
 
 Further technical notes live in [concept.md](concept.md) and [KANBAN.md](KANBAN.md).

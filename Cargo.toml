@@ -4,17 +4,18 @@ members = [
   "crates/malaka-core",
   "crates/malaka-cli",
   "crates/malaka-desktop",
+  "crates/malaka-ffi",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
 repository = "https://github.com/leonardobetti/malaka"
 
 [workspace.dependencies]
-malaka-core = { path = "crates/malaka-core", version = "0.1.0" }
+malaka-core = { path = "crates/malaka-core", version = "0.2.0" }
 thiserror = "2"
 anyhow = "1"
 zeroize = { version = "1.8", features = ["derive"] }
@@ -24,6 +25,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tar = { version = "0.4", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
 zxcvbn = "3"
+uniffi = "0.29"
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 ratatui = "0.29"

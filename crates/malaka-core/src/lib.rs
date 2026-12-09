@@ -21,12 +21,13 @@ pub use format::{
     KdfId, MAGIC, PayloadKind, inspect_file, inspect_reader,
 };
 pub use naming::{
-    MAX_FILE_SIZE, resolve_lock_output_path, resolve_unlock_directory_path,
-    resolve_unlock_output_path, validate_decrypted_basename,
+    MAX_FILE_SIZE, resolve_lock_output_path, resolve_lock_output_path_in_dir,
+    resolve_unlock_directory_path, resolve_unlock_output_path, validate_decrypted_basename,
 };
 pub use stream::{
-    OperationStage, ProgressUpdate, decrypt_file, decrypt_file_with_progress, encrypt_file,
-    encrypt_file_with_progress, encrypt_path_with_options,
+    DecryptOptions, OperationStage, PayloadPolicy, ProgressUpdate, decrypt_file,
+    decrypt_file_to_dir, decrypt_file_with_progress, encrypt_file, encrypt_file_to_dir,
+    encrypt_file_with_progress, encrypt_path_to_dir, encrypt_path_with_options,
 };
 pub use strength::{PassphraseStrength, evaluate_passphrase};
 
